@@ -81,24 +81,67 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("no bus", up.start("system", "", "")["error"])
         self.assertEqual(up.get_state()["phase"], "failed")
 
-    def test_successful_job_keeps_native_log_and_has_askpass(self):
-        fake_result = type("Result", (), {"returncode": 0})()
-        with patch.object(up.subprocess, "run", return_value=fake_result) as mock:
+    def test_system_job_has_no_tty_and_writes_both_logs(self):
+        native = Path(self.temp.name) / "omarchy-update.log"
+        probe = ["/bin/sh", "-c", "[ -t 0 ] && echo TTY || echo NO-TTY; echo \"$OMARCHY_UPDATE_LOGGED $SUDO_ASKPASS\""]
+        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_args", return_value=probe):
             self.assertEqual(up.run("system", "", ""), 0)
-        kwargs = mock.call_args.kwargs
-        self.assertNotIn("OMARCHY_UPDATE_LOGGED", kwargs["env"])
-        self.assertEqual(kwargs["env"]["SUDO_ASKPASS"], str(up.PLUGIN / "askpass.sh"))
-        self.assertEqual(kwargs["env"]["PATH"].split(os.pathsep)[0], str(up.PLUGIN / "bin"))
-        self.assertEqual(kwargs["stdin"], up.subprocess.DEVNULL)
+        expected = "NO-TTY\n1 " + str(up.PLUGIN / "askpass.sh") + "\n"
+        self.assertEqual(up.LOG_FILE.read_text(), expected)
+        self.assertEqual(native.read_text(), expected)
+        self.assertEqual(native.stat().st_mode & 0o777, 0o600)
         self.assertEqual(up.get_state()["phase"], "complete")
         self.assertEqual(up.STATE_DIR.stat().st_mode & 0o777, 0o700)
         self.assertEqual(up.STATE_FILE.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(up.LOG_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_native_log_symlink_is_refused(self):
+        target = Path(self.temp.name) / "victim"
+        target.write_text("keep")
+        link = Path(self.temp.name) / "omarchy-update.log"
+        link.symlink_to(target)
+        probe = ["/bin/sh", "-c", "echo hi"]
+        with patch.object(up, "NATIVE_LOG", link), patch.object(up, "job_args", return_value=probe):
+            self.assertEqual(up.run("system", "", ""), 0)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertIn("log analysis is skipped", up.LOG_FILE.read_text())
+
+    def test_flatpak_job_skips_native_log_and_system_env(self):
+        native = Path(self.temp.name) / "omarchy-update.log"
+        probe = ["/bin/sh", "-c", "echo \"[$OMARCHY_UPDATE_LOGGED]\""]
+        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_args", return_value=probe), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OMARCHY_UPDATE_LOGGED", None)
+            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 0)
+        self.assertEqual(up.LOG_FILE.read_text(), "[]\n")
+        self.assertFalse(native.exists())
 
     def test_failed_job_is_not_reported_success(self):
-        fake_result = type("Result", (), {"returncode": 42})()
-        with patch.object(up.subprocess, "run", return_value=fake_result):
+        with patch.object(up, "job_args", return_value=["/bin/sh", "-c", "exit 42"]):
             self.assertEqual(up.run("flatpak", "user", "org.example.App"), 42)
         self.assertEqual(up.get_state()["phase"], "failed")
+
+    def test_reboot_reason_kernel_flag_and_clean(self):
+        modules = Path(self.temp.name) / "modules"
+        flag = Path(self.temp.name) / "reboot-required"
+        no_hyprland = (1, "", "")
+        with patch.object(up, "MODULES", modules), patch.object(up, "REBOOT_FLAG", flag), \
+                patch.object(up, "call", return_value=no_hyprland):
+            self.assertIn("kernel", up.reboot_reason())
+            running = modules / os.uname().release
+            running.mkdir(parents=True)
+            (running / "vmlinuz").write_text("")
+            self.assertEqual(up.reboot_reason(), "")
+            flag.write_text("")
+            self.assertIn("require a reboot", up.reboot_reason())
+
+    def test_status_reports_reboot_only_after_completion(self):
+        with patch.object(up, "reboot_reason", return_value="Linux kernel was updated"):
+            up.save_state({"phase": "complete"})
+            self.assertIn("reboot to finish", up.status()["reboot"])
+            up.save_state({"phase": "failed"})
+            with patch.object(up, "unit_active", return_value=False):
+                self.assertNotIn("reboot", up.status())
 
     def test_interrupted_job_detected(self):
         up.save_state({"phase": "running", "started": 1})

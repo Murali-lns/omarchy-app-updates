@@ -15,6 +15,10 @@ STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/stat
 STATE_FILE = STATE_DIR / "job.json"
 LOG_FILE = STATE_DIR / "update.log"
 LOCK_FILE = STATE_DIR / "job.lock"
+# Omarchy's post-update analyzer reads this path; its `script` wrapper normally writes it.
+NATIVE_LOG = Path("/tmp/omarchy-update.log")
+REBOOT_FLAG = Path.home() / ".local/state/omarchy/reboot-required"
+MODULES = Path("/usr/lib/modules")
 UNIT = "omarchy-app-updates.service"
 APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,254}$")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -107,8 +111,54 @@ def unit_active():
     return rc == 0 and text.strip() in ("active", "activating")
 
 
+def reboot_reason():
+    """Mirror omarchy-update-restart's checks without prompting."""
+    running = os.uname().release
+    if not (MODULES / running / "vmlinuz").is_file():
+        return "Linux kernel was updated"
+    if REBOOT_FLAG.exists():
+        return "Updates require a reboot"
+    rc, text, _ = call(["/usr/bin/pgrep", "-x", "Hyprland"], 3)
+    for pid in text.split() if rc == 0 else []:
+        try:
+            if os.readlink(f"/proc/{int(pid)}/exe").endswith("(deleted)"):
+                return "Hyprland was updated"
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def open_native_log():
+    """Open Omarchy's analyzer log without following links or reusing another user's file."""
+    try:
+        fd = os.open(NATIVE_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        return None
+    return fd
+
+
+def run_logged(command, env, fds):
+    """Run without a PTY so Omarchy's prompts skip instead of waiting; copy output to every log."""
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env)
+    assert proc.stdout is not None
+    source = proc.stdout.fileno()
+    for chunk in iter(lambda: os.read(source, 65536), b""):
+        for fd in fds:
+            os.write(fd, chunk)
+    proc.stdout.close()
+    return proc.wait()
+
+
 def status():
     state = get_state()
+    if state.get("phase") == "complete":
+        reason = reboot_reason()
+        if reason:
+            state["reboot"] = reason + " — reboot to finish."
     # A crashed or killed transient unit is not a successful update.
     if state.get("phase") == "running" and not unit_active():
         state = dict(state)
@@ -174,28 +224,36 @@ def run(kind, installation, appid):
         state = {"phase": "running", "label": label, "started": int(time.time()), "message": "Updating in background…"}
         save_state(state)
         env = os.environ.copy()
+        fds = []
         if kind == "system":
-            # Keep Omarchy's `script` wrapper: its log is consumed by the native
-            # post-update analyzer. A scoped sudo shim forces graphical askpass
-            # inside that PTY and runs the already-permitted sleep inhibitor as
-            # this user, so the native stop hook can terminate its own process.
-            env.pop("OMARCHY_UPDATE_LOGGED", None)
+            # Skip Omarchy's `script` wrapper: its hidden PTY made interactive
+            # prompts (orphan removal, reboot) wait forever with the sleep
+            # blocker held. Without a TTY those steps report and move on. The
+            # analyzer's log is written here instead. A scoped sudo shim forces
+            # graphical askpass and runs the sleep inhibitor as this user.
+            env["OMARCHY_UPDATE_LOGGED"] = "1"
             env["SUDO_ASKPASS"] = str(PLUGIN / "askpass.sh")
             env["PATH"] = str(PLUGIN / "bin") + os.pathsep + env.get("PATH", "/usr/bin")
         # The GUI agent receives the password from Zenity only through sudo's
         # askpass pipe. Neither Python nor the journal sees the password.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(LOG_FILE, flags, 0o600)
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+        fds.append(fd)
+        if kind == "system":
+            native = open_native_log()
+            if native is None:
+                os.write(fd, b"Note: could not write /tmp/omarchy-update.log; Omarchy's log analysis is skipped.\n")
+            else:
+                fds.append(native)
+        rc = 127
         try:
-            with os.fdopen(fd, "wb") as log:
-                try:
-                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                            env=env, check=False)
-                    rc = result.returncode
-                except OSError as exc:
-                    log.write(("Could not run update: " + str(exc) + "\n").encode())
-                    rc = 127
+            try:
+                rc = run_logged(command, env, fds)
+            except OSError as exc:
+                os.write(fd, ("Could not run update: " + str(exc) + "\n").encode())
+                rc = 127
         finally:
+            for each in fds:
+                os.close(each)
             state["finished"] = int(time.time())
             state["phase"] = "complete" if rc == 0 else "failed"
             state["message"] = "Update completed. Refresh the list to verify." if rc == 0 else "Update failed (exit " + str(rc) + "). Review the log."

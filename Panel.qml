@@ -100,7 +100,7 @@ Panel {
     running: true
     repeat: true
     triggeredOnStart: true
-    onTriggered: root.scanNow()
+    onTriggered: { root.refreshStatus(); root.scanNow() }
   }
   Timer {
     interval: 5000
@@ -123,8 +123,10 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: "\uf021"
-    active: root.updating || root.rows.length > 0
-    tooltipText: root.updating ? "Updating apps in background" : root.rows.length + " app updates available"
+    active: root.updating || root.rows.length > 0 || !!root.job.reboot
+    tooltipText: root.updating ? "Updating apps in background"
+               : root.job.reboot ? root.job.reboot
+               : root.rows.length + " app updates available"
     onPressed: root.toggle()
 
     Rectangle {
@@ -232,6 +234,17 @@ Panel {
             text: root.notice || root.job.message || ""
             color: root.job.phase === "failed" || root.job.phase === "interrupted" ? Color.urgent : root.foreground
             font.family: root.fontName
+            font.pixelSize: Style.font.bodySmall
+          }
+          Text {
+            visible: !!root.job.reboot
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.job.reboot || ""
+            color: Color.urgent
+            font.family: root.fontName
+            font.bold: true
             font.pixelSize: Style.font.bodySmall
           }
           Text {
