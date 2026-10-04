@@ -1,11 +1,25 @@
 # App Updates for Omarchy
 
-The icon sits directly after **AI Agents Usage** on the right side of the bar. Open it by clicking or pressing **Super+Shift+V**.
+A refresh icon on the right of the bar, after **Task Manager**, with a badge showing how many updates are waiting. Click it or press **Super+Shift+V**.
 
-- **Refresh** checks pending repository, AUR and installed Flatpak app updates. It never installs anything.
-- A repository/AUR row's **Update all** button (or **Update system + AUR**) launches Omarchy's full `omarchy-update -y` transaction. Arch package updates cannot safely be applied one at a time. This may include keyring changes, snapshots, migrations, and service restarts; Omarchy decides whether a reboot is necessary. The plugin never auto-reboots.
-- A Flatpak row's **Update** button updates that app in its user or system installation.
-- Neither action opens a visible terminal. The update runs without a terminal at all, so Omarchy's interactive questions (remove orphaned packages, reboot now) are skipped instead of waiting forever: orphans are kept and the panel shows **Reboot needed** when a kernel, Hyprland, or other reboot-requiring update landed. The plugin also writes `/tmp/omarchy-update.log` for Omarchy's own log analysis. A plugin-scoped `sudo` shim forces a graphical Zenity askpass dialog if authentication is required. The sleep inhibitor is run as the user on systems that allow it so Omarchy can release it after the update. System Flatpak uses its own Polkit path. Never type a password into this panel. Passwords are not logged or stored by the plugin.
-- A transient **user systemd service** keeps the update alive if the shell reloads. It holds an exclusive job lock, and completion/failure is shown in the panel. A detailed local log is at `~/.local/state/omarchy/app-updates/update.log` (private state directory). Refresh to recheck after completion.
+## What the buttons do
 
-This is intentionally unattended: if Omarchy encounters an issue that requires a decision, its updater may stop and record a failure rather than opening a terminal. Review the log and resolve it manually before retrying. An update is **not** triggered by installing or opening this plugin.
+| Button | Updates | Why |
+|---|---|---|
+| **Update** on an AUR row | only that AUR package (`yay -S`) | AUR packages are built one at a time anyway |
+| **Update** on a Flatpak row | only that app (user or system installation) | Flatpak apps are self-contained |
+| **Update system** | all official Arch packages, through Omarchy's full `omarchy-update -y` (which also covers AUR, keyring, snapshots, migrations) | Arch does not support updating official packages one by one: partial upgrades can break the system |
+| **Update all** (top) | system, then AUR, then every Flatpak app | one click for everything |
+
+**Refresh** only checks; it never installs anything. The list refreshes itself after every update and every 30 minutes.
+
+## How it runs
+
+- No terminal opens. Updates run in a background **user systemd service**, so they survive a shell reload. An exclusive lock allows one update at a time.
+- If a password is needed, a graphical Zenity dialog asks for it via a plugin-scoped `sudo` shim. System Flatpak uses its own Polkit dialog. Never type a password into this panel; the plugin never sees, logs, or stores it.
+- Omarchy's interactive questions are skipped instead of waiting forever. Orphaned packages are kept (remove them later with `omarchy-update-orphan-pkgs` in a terminal), and nothing reboots automatically. When a reboot is needed (kernel, Hyprland, or Omarchy's reboot flag), the panel and tooltip say so.
+- The sleep inhibitor runs as your user so Omarchy can release it after the update.
+- Logs: `~/.local/state/omarchy/app-updates/update.log` (private). System updates also write `/tmp/omarchy-update.log` for Omarchy's own log check.
+- Checking uses a private package database, so it cannot collide with other `checkupdates` runs, and it retries once on a temporary failure.
+
+If Omarchy hits a problem that needs a decision, the update stops and shows a failure instead of opening a terminal. Review the log and fix it manually before retrying. Nothing updates when you install or open the plugin.
