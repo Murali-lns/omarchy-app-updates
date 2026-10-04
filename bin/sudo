@@ -1,0 +1,18 @@
+#!/bin/sh
+# Scoped to this plugin's system-update subprocess via PATH. Never receive or log a password.
+# Omarchy's sleep inhibitor works without root on this host. Keep it user-owned
+# so Omarchy's native stop hook can terminate the exact process it started.
+if [ "$#" -eq 7 ] &&
+   [ "$1" = systemd-inhibit ] &&
+   [ "$2" = '--what=sleep:idle' ] &&
+   [ "$3" = '--who=omarchy-update' ] &&
+   [ "$4" = '--why=Omarchy update in progress' ] &&
+   [ "$5" = '--mode=block' ] &&
+   [ "$6" = sleep ] &&
+   [ "$7" = infinity ]; then
+    shift
+    exec /usr/bin/systemd-inhibit "$@"
+fi
+# `script` gives the update a PTY for Omarchy's own log. Force sudo's GUI
+# askpass path instead of letting it prompt in that hidden terminal.
+exec /usr/bin/sudo -A "$@"

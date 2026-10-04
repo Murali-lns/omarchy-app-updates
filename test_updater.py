@@ -1,0 +1,115 @@
+"""No update commands or password dialogs are launched by these tests."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("app_updates", Path(__file__).with_name("updater.py"))
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(self.temp.cleanup)
+        directory = Path(self.temp.name) / "state"
+        self.paths = patch.multiple(up, STATE_DIR=directory, STATE_FILE=directory / "job.json",
+                                    LOCK_FILE=directory / "job.lock", LOG_FILE=directory / "update.log")
+        self.paths.start()
+        self.addCleanup(self.paths.stop)
+
+    def test_system_command_native_unattended(self):
+        self.assertEqual(up.job_args("system", "", ""), ["/usr/share/omarchy/bin/omarchy-update", "-y"])
+
+    def test_flatpak_command_argv_not_shell(self):
+        self.assertEqual(up.job_args("flatpak", "user", "org.example.App"),
+                         ["/usr/bin/flatpak", "update", "--noninteractive", "-y", "--user", "org.example.App"])
+
+    def test_reject_bad_actions_and_ids(self):
+        for params in [("system", "user", ""), ("flatpak", "root", "x.y"),
+                       ("flatpak", "user", "x;touch /tmp/no"), ("flatpak", "user", "-weird")]:
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                up.job_args(*params)
+
+    def test_empty_scans_not_errors(self):
+        with patch.object(up, "call", side_effect=[(2, "", ""), (1, "", ""), (0, "[]", ""), (0, "[]", "")]):
+            self.assertEqual(up.scan(), {"rows": [], "errors": [], "truncated": False})
+
+    def test_partial_scan_reports_failures(self):
+        with patch.object(up, "call", side_effect=[(124, "", "Timed out"), (1, "", "AUR offline"),
+                                                  (0, "{", ""), (0, "[]", "")]):
+            result = up.scan()
+        self.assertEqual(len(result["errors"]), 3)
+        self.assertEqual(result["rows"], [])
+
+    def test_mixed_scan_parses_safely(self):
+        with patch.object(up, "call", side_effect=[(0, "vim 1 -> 2\nmalformed\n", ""),
+                                                  (0, "brave-bin 1 -> 2 [10h]\n", ""),
+                                                  (0, json.dumps([{"application_id": "org.example.App", "name": "Sample"},
+                                                                  {"application_id": "bad;command"}]), ""),
+                                                  (0, "[]", "")]):
+            result = up.scan()
+        self.assertEqual([r["source"] for r in result["rows"]], ["System", "AUR", "Flatpak user"])
+        self.assertEqual(result["errors"], [])
+
+    def test_start_rejects_unknown_flatpak_without_launch(self):
+        with patch.object(up, "call", return_value=(1, "", "not installed")) as mock:
+            with self.assertRaisesRegex(ValueError, "not installed"):
+                up.start("flatpak", "user", "org.example.App")
+            mock.assert_called_once()
+
+    def test_start_does_not_launch_if_active(self):
+        with patch.object(up, "unit_active", return_value=True), patch.object(up, "call") as mock:
+            self.assertIn("already running", up.start("system", "", "")["error"])
+            mock.assert_not_called()
+
+    def test_start_launches_user_service_without_terminal(self):
+        with patch.object(up, "unit_active", return_value=False), patch.object(up, "call", return_value=(0, "ok", "")) as mock:
+            self.assertTrue(up.start("system", "", "")["started"])
+        argv = mock.call_args.args[0]
+        self.assertEqual(argv[0], "/usr/bin/systemd-run")
+        self.assertIn("--user", argv)
+        self.assertNotIn("--pty", argv)
+        self.assertEqual(up.get_state()["phase"], "starting")
+
+    def test_failed_launch_is_not_reported_as_running(self):
+        with patch.object(up, "unit_active", return_value=False), patch.object(up, "call", return_value=(1, "", "no bus")):
+            self.assertIn("no bus", up.start("system", "", "")["error"])
+        self.assertEqual(up.get_state()["phase"], "failed")
+
+    def test_successful_job_keeps_native_log_and_has_askpass(self):
+        fake_result = type("Result", (), {"returncode": 0})()
+        with patch.object(up.subprocess, "run", return_value=fake_result) as mock:
+            self.assertEqual(up.run("system", "", ""), 0)
+        kwargs = mock.call_args.kwargs
+        self.assertNotIn("OMARCHY_UPDATE_LOGGED", kwargs["env"])
+        self.assertEqual(kwargs["env"]["SUDO_ASKPASS"], str(up.PLUGIN / "askpass.sh"))
+        self.assertEqual(kwargs["env"]["PATH"].split(os.pathsep)[0], str(up.PLUGIN / "bin"))
+        self.assertEqual(kwargs["stdin"], up.subprocess.DEVNULL)
+        self.assertEqual(up.get_state()["phase"], "complete")
+        self.assertEqual(up.STATE_DIR.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(up.STATE_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_job_is_not_reported_success(self):
+        fake_result = type("Result", (), {"returncode": 42})()
+        with patch.object(up.subprocess, "run", return_value=fake_result):
+            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 42)
+        self.assertEqual(up.get_state()["phase"], "failed")
+
+    def test_interrupted_job_detected(self):
+        up.save_state({"phase": "running", "started": 1})
+        with patch.object(up, "unit_active", return_value=False):
+            self.assertEqual(up.status()["phase"], "interrupted")
+
+    def test_stale_start_detected(self):
+        up.save_state({"phase": "starting", "started": 1})
+        with patch.object(up, "unit_active", return_value=False):
+            self.assertEqual(up.status()["phase"], "interrupted")
+
+
+if __name__ == "__main__":
+    unittest.main()

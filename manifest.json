@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.murali-lns.app-updates",
+  "name": "App Updates",
+  "version": "1.0.0",
+  "author": "Murali-lns",
+  "license": "MIT",
+  "description": "Shows available Omarchy/AUR and Flatpak updates; applies them without a terminal.",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {"barWidget": "Panel.qml"},
+  "barWidget": {
+    "displayName": "App Updates",
+    "description": "Pending system and Flatpak app updates with graphical authentication.",
+    "category": "System",
+    "allowMultiple": false
+  }
+}
