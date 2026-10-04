@@ -20,7 +20,12 @@ NATIVE_LOG = Path("/tmp/omarchy-update.log")
 REBOOT_FLAG = Path.home() / ".local/state/omarchy/reboot-required"
 MODULES = Path("/usr/lib/modules")
 UNIT = "omarchy-app-updates.service"
+RETRY_DELAY = 3
 APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,254}$")
+AUR_NAME = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]{0,127}$")
+OMARCHY_UPDATE = ["/usr/share/omarchy/bin/omarchy-update", "-y"]
+# The shim, askpass and native log are needed whenever pacman/sudo may run.
+NEEDS_SUDO = ("system", "aur", "all")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
@@ -56,12 +61,12 @@ def output(data):
     print(json.dumps(data, ensure_ascii=False), flush=True)
 
 
-def call(argv, timeout):
+def call(argv, timeout, env=None):
     # Fixed executables and argv throughout; never interpolate package names into shell.
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=timeout, text=True,
-                           errors="replace", check=False)
+                           errors="replace", check=False, env=env)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "Timed out"
@@ -71,7 +76,15 @@ def call(argv, timeout):
 
 def scan():
     rows, errors = [], []
-    rc, text, err = call(["/usr/bin/checkupdates", "--nocolor"], 75)
+    # A private sync database: the shared /tmp/checkup-db-$UID collides with any
+    # other checkupdates run (its exit trap even deletes the other run's lock).
+    private_dir()
+    env = dict(os.environ, CHECKUPDATES_DB=str(STATE_DIR / "checkup-db"))
+    for attempt in range(2):
+        rc, text, err = call(["/usr/bin/checkupdates", "--nocolor"], 75, env)
+        if rc in (0, 2) or attempt:
+            break
+        time.sleep(RETRY_DELAY)  # transient: network not up yet, mirror hiccup
     if rc not in (0, 2):
         errors.append("System packages: " + (err.strip() or f"exit {rc}")[:180])
     else:
@@ -180,21 +193,49 @@ def status():
     return state
 
 
-def job_args(kind, installation, appid):
-    if kind == "system" and not installation and not appid:
+def flatpak_update(installation, appid=None):
+    argv = ["/usr/bin/flatpak", "update", "--noninteractive", "-y", "--" + installation]
+    return argv + [appid] if appid else argv
+
+
+def job_commands(kind, installation, appid):
+    """Every job is a fixed list of argv lists; names are validated, never shell-interpolated."""
+    if installation or appid:
+        if kind == "flatpak" and installation in ("user", "system") and APP_ID.fullmatch(appid or ""):
+            return [flatpak_update(installation, appid)]
+        if kind == "aur" and not installation and AUR_NAME.fullmatch(appid or ""):
+            # One AUR package; yay builds it against the current system. Repo
+            # packages are never upgraded one at a time (Arch partial upgrade).
+            return [["/usr/bin/yay", "-S", "--needed", "--noconfirm", "--answerdiff", "None",
+                     "--answerclean", "None", "--answeredit", "None", "--removemake", appid]]
+        raise ValueError("Invalid update selection")
+    if kind == "system":
         # Omarchy's own -y upgrade manages pacman, AUR, migrations, snapshots.
-        return ["/usr/share/omarchy/bin/omarchy-update", "-y"]
-    if kind == "flatpak" and installation in ("user", "system") and APP_ID.fullmatch(appid or ""):
-        return ["/usr/bin/flatpak", "update", "--noninteractive", "-y", "--" + installation, appid]
+        return [OMARCHY_UPDATE]
+    if kind == "all":
+        return [OMARCHY_UPDATE, flatpak_update("user"), flatpak_update("system")]
     raise ValueError("Invalid update selection")
 
 
+LABELS = {"system": "System packages (full Omarchy update)", "all": "Everything (system, AUR, Flatpak)"}
+
+
+def job_label(kind, installation, appid):
+    if kind in LABELS:
+        return LABELS[kind]
+    return ("AUR: " if kind == "aur" else "Flatpak " + installation + ": ") + appid
+
+
 def start(kind, installation, appid):
-    job_args(kind, installation, appid)
+    job_commands(kind, installation, appid)
     if kind == "flatpak":
         rc, _, _ = call(["/usr/bin/flatpak", "info", "--" + installation, appid], 5)
         if rc:
             raise ValueError("Flatpak app is not installed in the selected installation")
+    if kind == "aur":
+        rc, _, _ = call(["/usr/bin/pacman", "-Qmq", appid], 5)
+        if rc:
+            raise ValueError("Not an installed AUR package")
     if unit_active():
         return {"error": "An update is already running"}
     save_state({"phase": "starting", "started": int(time.time()), "message": "Starting background update…"})
@@ -213,19 +254,19 @@ def run(kind, installation, appid):
         installation = ""
     if appid == "-":
         appid = ""
-    command = job_args(kind, installation, appid)
+    commands = job_commands(kind, installation, appid)
     private_dir()
     with LOCK_FILE.open("a+b") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 1
-        label = "Omarchy system + AUR" if kind == "system" else "Flatpak " + installation + ": " + appid
+        label = job_label(kind, installation, appid)
         state = {"phase": "running", "label": label, "started": int(time.time()), "message": "Updating in background…"}
         save_state(state)
         env = os.environ.copy()
         fds = []
-        if kind == "system":
+        if kind in NEEDS_SUDO:
             # Skip Omarchy's `script` wrapper: its hidden PTY made interactive
             # prompts (orphan removal, reboot) wait forever with the sleep
             # blocker held. Without a TTY those steps report and move on. The
@@ -238,7 +279,7 @@ def run(kind, installation, appid):
         # askpass pipe. Neither Python nor the journal sees the password.
         fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
         fds.append(fd)
-        if kind == "system":
+        if kind in ("system", "all"):
             native = open_native_log()
             if native is None:
                 os.write(fd, b"Note: could not write /tmp/omarchy-update.log; Omarchy's log analysis is skipped.\n")
@@ -247,7 +288,10 @@ def run(kind, installation, appid):
         rc = 127
         try:
             try:
-                rc = run_logged(command, env, fds)
+                for command in commands:
+                    rc = run_logged(command, env, fds)
+                    if rc:
+                        break
             except OSError as exc:
                 os.write(fd, ("Could not run update: " + str(exc) + "\n").encode())
                 rc = 127
@@ -256,7 +300,7 @@ def run(kind, installation, appid):
                 os.close(each)
             state["finished"] = int(time.time())
             state["phase"] = "complete" if rc == 0 else "failed"
-            state["message"] = "Update completed. Refresh the list to verify." if rc == 0 else "Update failed (exit " + str(rc) + "). Review the log."
+            state["message"] = "Update completed." if rc == 0 else "Update failed (exit " + str(rc) + "). Review the log."
             state["exitCode"] = rc
             save_state(state)
         return rc

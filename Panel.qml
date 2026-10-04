@@ -10,6 +10,9 @@ Panel {
   moduleName: "io.github.murali-lns.app-updates"
   ipcTarget: moduleName
   manageIpc: false
+  // Without an implicit size the bar lays this widget out at 0 px (invisible).
+  implicitWidth: icon.implicitWidth
+  implicitHeight: icon.implicitHeight
 
   readonly property string helper: Qt.resolvedUrl("updater.py").toString().replace(/^file:\/\//, "")
   property var rows: []
@@ -18,7 +21,12 @@ Panel {
   property bool launching: false
   property bool scanning: false
   property string notice: ""
+  property real lastScanAt: 0
   readonly property bool updating: launching || job.phase === "running" || job.phase === "starting"
+  readonly property bool busy: updating || startProc.running
+  readonly property var systemRows: rows.filter(function(r) { return r.source === "System" })
+  readonly property var aurRows: rows.filter(function(r) { return r.source === "AUR" })
+  readonly property var flatpakRows: rows.filter(function(r) { return r.source.indexOf("Flatpak ") === 0 })
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color subdued: Qt.darker(foreground, 1.5)
   readonly property string fontName: bar ? bar.fontFamily : Style.font.family
@@ -26,6 +34,7 @@ Panel {
   function decode(raw) {
     try { return JSON.parse(raw || "{}") } catch (e) { return { error: "Invalid updater response" } }
   }
+  function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s") }
   function scanNow() {
     if (!scanProc.running && !updating) {
       scanning = true
@@ -40,7 +49,7 @@ Panel {
     }
   }
   function applyUpdate(kind, installation, appid) {
-    if (updating || startProc.running) return
+    if (busy) return
     launching = true
     notice = "Starting background update…"
     startProc.command = ["/usr/bin/python3", helper, "start", kind, installation || "", appid || ""]
@@ -55,14 +64,17 @@ Panel {
     stdout: StdioCollector { id: scanOut; waitForEnd: true }
     onExited: function(code) {
       root.scanning = false
+      root.lastScanAt = Date.now()
       var value = root.decode(scanOut.text)
       if (code !== 0 || value.error) {
         root.errors = [value.error || "Could not check for updates (exit " + code + ")"]
-      } else {
-        root.rows = value.rows || []
-        root.errors = value.errors || []
-        if (value.truncated) root.errors.push("List is truncated; refresh after updating.")
+        return
       }
+      // Build a new array: mutating a var property in place does not notify QML.
+      var problems = (value.errors || []).slice()
+      if (value.truncated) problems.push("List is truncated; refresh after updating.")
+      root.rows = value.rows || []
+      root.errors = problems
     }
   }
   Process {
@@ -74,13 +86,15 @@ Panel {
       if (code !== 0) return
       var next = root.decode(statusOut.text)
       if (next.error) { root.notice = next.error; return }
-      var previous = root.job.phase
       root.job = next
       if (next.phase === "running" || next.phase === "complete" || next.phase === "failed" || next.phase === "interrupted") {
         root.launching = false
         root.notice = ""
       }
-      if (previous === "running" && next.phase === "complete") root.scanNow()
+      // Rescan whenever a job finished after the last scan. This also covers
+      // Omarchy restarting the shell mid-update, which loses in-memory state.
+      if (next.phase !== "running" && next.phase !== "starting" && next.finished
+          && next.finished * 1000 > root.lastScanAt) root.scanNow()
     }
   }
   Process {
@@ -109,6 +123,14 @@ Panel {
     triggeredOnStart: true
     onTriggered: root.refreshStatus()
   }
+  // Cheap background status check so a job that finished while the panel was
+  // closed (or across a shell restart) still clears the badge via a rescan.
+  Timer {
+    interval: 60000
+    running: !root.opened && !root.updating
+    repeat: true
+    onTriggered: root.refreshStatus()
+  }
   IpcHandler {
     target: root.moduleName
     function open(): void { root.open() }
@@ -117,6 +139,11 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): string { root.scanNow(); return "ok" }
+    function summary(): string {
+      return JSON.stringify({ width: root.width, opened: root.opened, total: root.rows.length,
+                              system: root.systemRows.length, aur: root.aurRows.length,
+                              flatpak: root.flatpakRows.length, errors: root.errors, phase: root.job.phase || "", lastScanAt: root.lastScanAt })
+    }
   }
   BarIconButton {
     id: icon
@@ -124,9 +151,10 @@ Panel {
     bar: root.bar
     text: "\uf021"
     active: root.updating || root.rows.length > 0 || !!root.job.reboot
-    tooltipText: root.updating ? "Updating apps in background"
+    tooltipText: root.updating ? "Updating in background"
                : root.job.reboot ? root.job.reboot
-               : root.rows.length + " app updates available"
+               : root.rows.length === 0 ? "Everything is up to date"
+               : root.plural(root.rows.length, "update") + " available"
     onPressed: root.toggle()
 
     Rectangle {
@@ -185,7 +213,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            text: "App Updates"
+            text: "Updates"
             color: root.foreground
             font.family: root.fontName
             font.bold: true
@@ -195,7 +223,9 @@ Panel {
             width: parent.width
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
-            text: root.scanning ? "Checking packages and Flatpak…" : root.rows.length + " pending · Refresh to check again"
+            text: root.scanning ? "Checking…"
+                : root.rows.length === 0 ? "Nothing to update."
+                : root.plural(root.rows.length, "update") + " available"
             color: root.subdued
             font.family: root.fontName
             font.pixelSize: Style.font.bodySmall
@@ -206,32 +236,24 @@ Panel {
               text: "Refresh"
               bordered: true
               focusable: true
-              enabled: !root.scanning && !root.updating
+              enabled: !root.scanning && !root.busy
               onClicked: root.scanNow()
             }
             Button {
-              text: "Update system + AUR"
+              text: "Update all"
+              tooltipText: "System, AUR and Flatpak, one after another"
               bordered: true
               focusable: true
-              enabled: !root.updating && !startProc.running && root.rows.some(function(r) { return r.source === "System" || r.source === "AUR" })
-              onClicked: root.applyUpdate("system", "", "")
+              enabled: !root.busy && root.rows.length > 0
+              onClicked: root.applyUpdate("all", "", "")
             }
-          }
-          Text {
-            width: parent.width
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            text: "System/AUR buttons run the full Omarchy upgrade, not a partial package upgrade. No terminal opens; enter your password only in the graphical authentication dialog."
-            color: root.subdued
-            font.family: root.fontName
-            font.pixelSize: Style.font.bodySmall
           }
           Text {
             visible: root.notice !== "" || !!root.job.phase
             width: parent.width
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
-            text: root.notice || root.job.message || ""
+            text: root.notice || ((root.job.label ? root.job.label + ": " : "") + (root.job.message || ""))
             color: root.job.phase === "failed" || root.job.phase === "interrupted" ? Color.urgent : root.foreground
             font.family: root.fontName
             font.pixelSize: Style.font.bodySmall
@@ -270,23 +292,62 @@ Panel {
               font.pixelSize: Style.font.bodySmall
             }
           }
+
+          // System (official Arch repos): only as a whole; partial upgrades are unsupported.
+          Row {
+            visible: root.systemRows.length > 0
+            width: content.width
+            spacing: Style.space(8)
+            Text {
+              width: parent.width - systemButton.width - parent.spacing
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: "System · " + root.systemRows.length
+              color: root.foreground
+              font.family: root.fontName
+              font.bold: true
+              font.pixelSize: Style.font.body
+            }
+            Button {
+              id: systemButton
+              text: "Update system"
+              tooltipText: "Omarchy's full update (also covers AUR)"
+              bordered: true
+              focusable: true
+              enabled: !root.busy
+              onClicked: root.applyUpdate("system", "", "")
+            }
+          }
           Text {
-            visible: !root.scanning && root.rows.length === 0 && root.errors.length === 0
-            text: "Everything checked is up to date."
+            visible: root.systemRows.length > 0
+            width: parent.width
+            wrapMode: Text.WordWrap
             textFormat: Text.PlainText
+            text: "Arch updates system packages together, never one by one: " + root.systemRows.map(function(r) { return r.name }).join(", ")
+            color: root.subdued
+            font.family: root.fontName
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            visible: root.aurRows.length > 0
+            textFormat: Text.PlainText
+            text: "AUR · " + root.aurRows.length
             color: root.foreground
             font.family: root.fontName
+            font.bold: true
             font.pixelSize: Style.font.body
           }
           Repeater {
-            model: root.rows
+            model: root.aurRows
             Row {
               required property var modelData
               width: content.width
               spacing: Style.space(8)
               Column {
-                width: parent.width - updateButton.width - parent.spacing
+                width: parent.width - rowButton.width - parent.spacing
                 spacing: Style.space(2)
+                anchors.verticalCenter: parent.verticalCenter
                 Text {
                   width: parent.width
                   elide: Text.ElideRight
@@ -300,24 +361,70 @@ Panel {
                   width: parent.width
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
-                  text: modelData.source + " · " + modelData.version
+                  text: modelData.version
                   color: root.subdued
                   font.family: root.fontName
                   font.pixelSize: Style.font.bodySmall
                 }
               }
               Button {
-                id: updateButton
-                text: modelData.source.indexOf("Flatpak ") === 0 ? "Update" : "Update all"
-                tooltipText: modelData.source.indexOf("Flatpak ") === 0 ? "Update this Flatpak app" : "Full Omarchy upgrade (all system and AUR packages)"
+                id: rowButton
+                text: "Update"
+                tooltipText: "Update only " + modelData.name
                 bordered: true
                 focusable: true
-                enabled: !root.updating && !startProc.running
-                onClicked: {
-                  if (modelData.source.indexOf("Flatpak ") === 0)
-                    root.applyUpdate("flatpak", modelData.source.substring(8), modelData.id)
-                  else root.applyUpdate("system", "", "")
+                enabled: !root.busy
+                onClicked: root.applyUpdate("aur", "", modelData.id)
+              }
+            }
+          }
+
+          Text {
+            visible: root.flatpakRows.length > 0
+            textFormat: Text.PlainText
+            text: "Flatpak apps · " + root.flatpakRows.length
+            color: root.foreground
+            font.family: root.fontName
+            font.bold: true
+            font.pixelSize: Style.font.body
+          }
+          Repeater {
+            model: root.flatpakRows
+            Row {
+              required property var modelData
+              width: content.width
+              spacing: Style.space(8)
+              Column {
+                width: parent.width - rowButton.width - parent.spacing
+                spacing: Style.space(2)
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                  width: parent.width
+                  elide: Text.ElideRight
+                  textFormat: Text.PlainText
+                  text: modelData.name
+                  color: root.foreground
+                  font.family: root.fontName
+                  font.pixelSize: Style.font.body
                 }
+                Text {
+                  width: parent.width
+                  elide: Text.ElideRight
+                  textFormat: Text.PlainText
+                  text: modelData.version
+                  color: root.subdued
+                  font.family: root.fontName
+                  font.pixelSize: Style.font.bodySmall
+                }
+              }
+              Button {
+                id: rowButton
+                text: "Update"
+                tooltipText: "Update only " + modelData.name
+                bordered: true
+                focusable: true
+                enabled: !root.busy
+                onClicked: root.applyUpdate("flatpak", modelData.source.substring(8), modelData.id)
               }
             }
           }

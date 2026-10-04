@@ -23,24 +23,72 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(self.paths.stop)
 
     def test_system_command_native_unattended(self):
-        self.assertEqual(up.job_args("system", "", ""), ["/usr/share/omarchy/bin/omarchy-update", "-y"])
+        self.assertEqual(up.job_commands("system", "", ""), [["/usr/share/omarchy/bin/omarchy-update", "-y"]])
 
     def test_flatpak_command_argv_not_shell(self):
-        self.assertEqual(up.job_args("flatpak", "user", "org.example.App"),
-                         ["/usr/bin/flatpak", "update", "--noninteractive", "-y", "--user", "org.example.App"])
+        self.assertEqual(up.job_commands("flatpak", "user", "org.example.App"),
+                         [["/usr/bin/flatpak", "update", "--noninteractive", "-y", "--user", "org.example.App"]])
+
+    def test_aur_single_package_noninteractive(self):
+        argv = up.job_commands("aur", "", "brave-bin")[0]
+        self.assertEqual(argv[:3], ["/usr/bin/yay", "-S", "--needed"])
+        self.assertIn("--noconfirm", argv)
+        self.assertEqual(argv[-1], "brave-bin")
+
+    def test_all_runs_system_then_both_flatpak_installations(self):
+        cmds = up.job_commands("all", "", "")
+        self.assertEqual(cmds[0], ["/usr/share/omarchy/bin/omarchy-update", "-y"])
+        self.assertEqual([c[-1] for c in cmds[1:]], ["--user", "--system"])
 
     def test_reject_bad_actions_and_ids(self):
-        for params in [("system", "user", ""), ("flatpak", "root", "x.y"),
-                       ("flatpak", "user", "x;touch /tmp/no"), ("flatpak", "user", "-weird")]:
+        for params in [("system", "user", ""), ("system", "", "vim"), ("flatpak", "root", "x.y"),
+                       ("flatpak", "user", "x;touch /tmp/no"), ("flatpak", "user", "-weird"),
+                       ("aur", "", "-Syu"), ("aur", "", "a b"), ("aur", "user", "brave-bin"),
+                       ("aur", "", ""), ("all", "", "x"), ("pacman", "", "")]:
             with self.subTest(params=params), self.assertRaises(ValueError):
-                up.job_args(*params)
+                up.job_commands(*params)
+
+    def test_start_rejects_non_aur_package_without_launch(self):
+        with patch.object(up, "call", return_value=(1, "", "")) as mock:
+            with self.assertRaisesRegex(ValueError, "AUR"):
+                up.start("aur", "", "vim")
+            self.assertEqual(mock.call_args.args[0], ["/usr/bin/pacman", "-Qmq", "vim"])
+
+    def test_multi_step_job_stops_at_first_failure(self):
+        marker = Path(self.temp.name) / "second-ran"
+        cmds = [["/bin/sh", "-c", "exit 3"], ["/bin/sh", "-c", "touch " + str(marker)]]
+        with patch.object(up, "NATIVE_LOG", Path(self.temp.name) / "n.log"), \
+                patch.object(up, "job_commands", return_value=cmds):
+            self.assertEqual(up.run("all", "", ""), 3)
+        self.assertFalse(marker.exists())
+        self.assertEqual(up.get_state()["phase"], "failed")
+        self.assertIn("Everything", up.get_state()["label"])
+
+    def test_aur_job_gets_askpass_but_no_native_log(self):
+        native = Path(self.temp.name) / "n.log"
+        probe = [["/bin/sh", "-c", "echo \"$SUDO_ASKPASS\""]]
+        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=probe):
+            self.assertEqual(up.run("aur", "", "brave-bin"), 0)
+        self.assertEqual(up.LOG_FILE.read_text().strip(), str(up.PLUGIN / "askpass.sh"))
+        self.assertFalse(native.exists())
 
     def test_empty_scans_not_errors(self):
         with patch.object(up, "call", side_effect=[(2, "", ""), (1, "", ""), (0, "[]", ""), (0, "[]", "")]):
             self.assertEqual(up.scan(), {"rows": [], "errors": [], "truncated": False})
 
+    def test_system_scan_retries_once_with_private_db(self):
+        with patch.object(up, "RETRY_DELAY", 0), \
+                patch.object(up, "call", side_effect=[(1, "", "Cannot fetch updates"), (0, "vim 1 -> 2\n", ""),
+                                                      (1, "", ""), (0, "[]", ""), (0, "[]", "")]) as mock:
+            result = up.scan()
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["rows"][0]["name"], "vim")
+        env = mock.call_args_list[0].args[2]
+        self.assertEqual(env["CHECKUPDATES_DB"], str(up.STATE_DIR / "checkup-db"))
+
     def test_partial_scan_reports_failures(self):
-        with patch.object(up, "call", side_effect=[(124, "", "Timed out"), (1, "", "AUR offline"),
+        with patch.object(up, "RETRY_DELAY", 0), \
+                patch.object(up, "call", side_effect=[(124, "", "Timed out"), (124, "", "Timed out"), (1, "", "AUR offline"),
                                                   (0, "{", ""), (0, "[]", "")]):
             result = up.scan()
         self.assertEqual(len(result["errors"]), 3)
@@ -84,7 +132,7 @@ class UpdateTests(unittest.TestCase):
     def test_system_job_has_no_tty_and_writes_both_logs(self):
         native = Path(self.temp.name) / "omarchy-update.log"
         probe = ["/bin/sh", "-c", "[ -t 0 ] && echo TTY || echo NO-TTY; echo \"$OMARCHY_UPDATE_LOGGED $SUDO_ASKPASS\""]
-        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_args", return_value=probe):
+        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=[probe]):
             self.assertEqual(up.run("system", "", ""), 0)
         expected = "NO-TTY\n1 " + str(up.PLUGIN / "askpass.sh") + "\n"
         self.assertEqual(up.LOG_FILE.read_text(), expected)
@@ -101,7 +149,7 @@ class UpdateTests(unittest.TestCase):
         link = Path(self.temp.name) / "omarchy-update.log"
         link.symlink_to(target)
         probe = ["/bin/sh", "-c", "echo hi"]
-        with patch.object(up, "NATIVE_LOG", link), patch.object(up, "job_args", return_value=probe):
+        with patch.object(up, "NATIVE_LOG", link), patch.object(up, "job_commands", return_value=[probe]):
             self.assertEqual(up.run("system", "", ""), 0)
         self.assertEqual(target.read_text(), "keep")
         self.assertIn("log analysis is skipped", up.LOG_FILE.read_text())
@@ -109,7 +157,7 @@ class UpdateTests(unittest.TestCase):
     def test_flatpak_job_skips_native_log_and_system_env(self):
         native = Path(self.temp.name) / "omarchy-update.log"
         probe = ["/bin/sh", "-c", "echo \"[$OMARCHY_UPDATE_LOGGED]\""]
-        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_args", return_value=probe), \
+        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=[probe]), \
                 patch.dict(os.environ, {}, clear=False):
             os.environ.pop("OMARCHY_UPDATE_LOGGED", None)
             self.assertEqual(up.run("flatpak", "user", "org.example.App"), 0)
@@ -117,7 +165,7 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(native.exists())
 
     def test_failed_job_is_not_reported_success(self):
-        with patch.object(up, "job_args", return_value=["/bin/sh", "-c", "exit 42"]):
+        with patch.object(up, "job_commands", return_value=[["/bin/sh", "-c", "exit 42"]]):
             self.assertEqual(up.run("flatpak", "user", "org.example.App"), 42)
         self.assertEqual(up.get_state()["phase"], "failed")
 

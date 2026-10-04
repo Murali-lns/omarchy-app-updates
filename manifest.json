@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.murali-lns.app-updates",
   "name": "App Updates",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Murali-lns",
   "license": "MIT",
   "description": "Shows available Omarchy/AUR and Flatpak updates; applies them without a terminal.",
