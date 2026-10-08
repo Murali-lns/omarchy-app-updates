@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -200,6 +201,25 @@ class UpdateTests(unittest.TestCase):
         up.save_state({"phase": "starting", "started": 1})
         with patch.object(up, "unit_active", return_value=False):
             self.assertEqual(up.status()["phase"], "interrupted")
+
+    def test_privilege_shims_are_executable_shell(self):
+        # Both runners Omarchy's update chain can pick need a PATH shim: with no
+        # TTY, stay-awake start chooses pkexec, and a root-owned sleep inhibitor
+        # cannot be released by the user-side stop hook (the 2026-10-08 failure).
+        shim_dir = Path(__file__).with_name("bin")
+        for name in ("sudo", "pkexec"):
+            shim = shim_dir / name
+            self.assertTrue(shim.is_file(), name)
+            self.assertTrue(os.access(shim, os.X_OK), name)
+            self.assertEqual(subprocess.run(["/bin/sh", "-n", str(shim)], check=False).returncode, 0, name)
+
+    def test_pkexec_shim_keeps_the_inhibitor_user_owned(self):
+        # The exact stay-awake argv runs systemd-inhibit directly as this user;
+        # every other pkexec call passes through to the real binary unchanged.
+        text = (Path(__file__).with_name("bin") / "pkexec").read_text(encoding="utf-8")
+        self.assertIn("'--who=omarchy-update'", text)
+        self.assertIn('exec /usr/bin/systemd-inhibit "$@"', text)
+        self.assertIn('exec /usr/bin/pkexec "$@"', text)
 
 
 if __name__ == "__main__":
