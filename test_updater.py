@@ -270,6 +270,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(text.count("environment: root.childEnv"), processes)
         self.assertEqual(text.count('["/usr/bin/python3", "-I", "-S", helper'), processes)
         self.assertEqual(text.count("onTriggered: scanProc.running = false"), 1)
+        self.assertEqual(text.count("Text {"), text.count("textFormat: Text.PlainText"))
         source = Path(__file__).with_name("updater.py").read_text()
         self.assertNotIn("subprocess.run(", source)
         self.assertNotIn("capture_output", source)

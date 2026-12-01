@@ -205,6 +205,7 @@ Panel {
       anchors.top: parent.top
       Text {
         anchors.centerIn: parent
+        textFormat: Text.PlainText
         text: root.rows.length > 9 ? "9+" : String(root.rows.length)
         color: Color.popups.background
         font.family: root.fontName
