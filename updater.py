@@ -2,10 +2,12 @@
 """Unprivileged bridge for the App Updates bar panel. Never handles passwords."""
 import argparse
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import subprocess
 import sys
 import time
@@ -24,6 +26,14 @@ RETRY_DELAY = 3
 APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,254}$")
 AUR_NAME = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]{0,127}$")
 FLATPAK = Path("/usr/bin/flatpak")
+TRUSTED_PATH = "/usr/bin:/usr/sbin"
+# What checkupdates, yay, flatpak and systemctl --user need to find the user's
+# session and caches. The update job itself runs under systemd and does not use this.
+CHILD_ENV_KEYS = ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LANG")
+CALL_OUTPUT_LIMIT = 1024 * 1024
+STATE_LIMIT = 64 * 1024
+# The panel's StdioCollector buffers the whole reply, so the cap lives here.
+OUTPUT_LIMIT = 1024 * 1024
 OMARCHY_UPDATE = ["/usr/share/omarchy/bin/omarchy-update", "-y"]
 # The shim, askpass and native log are needed whenever pacman/sudo may run.
 NEEDS_SUDO = ("system", "aur", "all")
@@ -52,27 +62,75 @@ def save_state(state):
 
 def get_state():
     try:
-        value = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        with STATE_FILE.open("rb") as file:
+            raw = file.read(STATE_LIMIT + 1)
+        if len(raw) > STATE_LIMIT:
+            return {}
+        value = json.loads(raw.decode("utf-8"))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+def child_env(extra=None):
+    """The shell starts this helper with a cleared environment; tools get a fixed PATH."""
+    env = {key: os.environ[key] for key in CHILD_ENV_KEYS if os.environ.get(key)}
+    env["PATH"] = TRUSTED_PATH
+    env.update(extra or {})
+    return env
+
+
 def output(data):
-    print(json.dumps(data, ensure_ascii=False), flush=True)
+    text = json.dumps(data, ensure_ascii=False)
+    if len(text.encode("utf-8")) > OUTPUT_LIMIT:
+        text = json.dumps({"error": "Updater reply too large"})
+    print(text, flush=True)
 
 
-def call(argv, timeout, env=None):
-    # Fixed executables and argv throughout; never interpolate package names into shell.
+def call(argv, timeout, env=None, limit=CALL_OUTPUT_LIMIT):
+    """Run a fixed argv; read both streams in chunks, killing the tool past limit or deadline.
+
+    Never interpolate package names into a shell. Nothing beyond limit + 1 bytes
+    per stream is ever held, unlike subprocess.run's capture."""
     try:
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=timeout, text=True,
-                           errors="replace", check=False, env=env)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", "Timed out"
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=child_env(env))
     except OSError as exc:
         return 127, "", str(exc)
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    buffers = {out_fd: bytearray(), err_fd: bytearray()}
+    deadline = time.monotonic() + timeout
+    failure = None
+    with selectors.DefaultSelector() as selector:
+        for stream in (proc.stdout, proc.stderr):
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map() and failure is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = (124, "Timed out")
+                break
+            for key, _ in selector.select(remaining):
+                buffer = buffers[key.fd]
+                chunk = os.read(key.fd, min(65536, limit + 1 - len(buffer)))
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                buffer.extend(chunk)
+                if len(buffer) > limit:
+                    failure = (125, "Output too large")
+                    break
+    if failure:
+        proc.kill()
+    for stream in (proc.stdout, proc.stderr):
+        stream.close()
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    if failure:
+        return failure[0], "", failure[1]
+    return rc, buffers[out_fd].decode("utf-8", "replace"), buffers[err_fd].decode("utf-8", "replace")
 
 
 def scan():
@@ -80,7 +138,7 @@ def scan():
     # A private sync database: the shared /tmp/checkup-db-$UID collides with any
     # other checkupdates run (its exit trap even deletes the other run's lock).
     private_dir()
-    env = dict(os.environ, CHECKUPDATES_DB=str(STATE_DIR / "checkup-db"))
+    env = {"CHECKUPDATES_DB": str(STATE_DIR / "checkup-db")}
     for attempt in range(2):
         rc, text, err = call(["/usr/bin/checkupdates", "--nocolor"], 75, env)
         if rc in (0, 2) or attempt:
@@ -143,14 +201,17 @@ def waiting_for_password(cgroup=None):
     cgroup = cgroup or unit_cgroup()
     if cgroup is None or not cgroup.is_dir():
         return False
-    for procs in [cgroup / "cgroup.procs", *cgroup.rglob("*/cgroup.procs")]:
+    nested = itertools.islice(cgroup.rglob("*/cgroup.procs"), 64)
+    for procs in itertools.chain([cgroup / "cgroup.procs"], nested):
         try:
-            pids = procs.read_text().split()
+            with procs.open("rb") as file:
+                pids = file.read(64 * 1024).split()
         except OSError:
             continue
-        for pid in pids:
+        for pid in pids[:4096]:
             try:
-                comm = Path(f"/proc/{int(pid)}/comm").read_text().strip()
+                with open(f"/proc/{int(pid)}/comm", "rb") as file:
+                    comm = file.read(64).decode("utf-8", "replace").strip()
             except (OSError, ValueError):
                 continue
             if comm in PROMPT_COMMS:

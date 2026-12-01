@@ -31,6 +31,18 @@ Panel {
   readonly property color subdued: Qt.darker(foreground, 1.5)
   readonly property string fontName: bar ? bar.fontFamily : Style.font.family
 
+  // The helper gets only what checkupdates, yay, flatpak and systemctl --user
+  // need to reach this user's session; nothing else from the shell environment.
+  readonly property var childEnv: {
+    var env = {}
+    var keys = ["HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LANG"]
+    for (var i = 0; i < keys.length; i++) {
+      var value = Quickshell.env(keys[i])
+      if (value) env[keys[i]] = String(value)
+    }
+    return env
+  }
+
   function decode(raw) {
     try { return JSON.parse(raw || "{}") } catch (e) { return { error: "Invalid updater response" } }
   }
@@ -38,13 +50,13 @@ Panel {
   function scanNow() {
     if (!scanProc.running && !updating) {
       scanning = true
-      scanProc.command = ["/usr/bin/python3", helper, "scan"]
+      scanProc.command = ["/usr/bin/python3", "-I", "-S", helper, "scan"]
       scanProc.running = true
     }
   }
   function refreshStatus() {
     if (!statusProc.running) {
-      statusProc.command = ["/usr/bin/python3", helper, "status"]
+      statusProc.command = ["/usr/bin/python3", "-I", "-S", helper, "status"]
       statusProc.running = true
     }
   }
@@ -52,7 +64,7 @@ Panel {
     if (busy) return
     launching = true
     notice = "Starting background update…"
-    startProc.command = ["/usr/bin/python3", helper, "start", kind, installation || "", appid || ""]
+    startProc.command = ["/usr/bin/python3", "-I", "-S", helper, "start", kind, installation || "", appid || ""]
     startProc.running = true
   }
   onOpenedChanged: if (opened) { refreshStatus(); scanNow() }
@@ -60,6 +72,8 @@ Panel {
   Process {
     id: scanProc
     running: false
+    clearEnvironment: true
+    environment: root.childEnv
     command: []
     stdout: StdioCollector { id: scanOut; waitForEnd: true }
     onExited: function(code) {
@@ -77,9 +91,17 @@ Panel {
       root.errors = problems
     }
   }
+  // Past this the helper is stuck: its own tool timeouts add up to less.
+  Timer {
+    interval: 300000
+    running: scanProc.running
+    onTriggered: scanProc.running = false
+  }
   Process {
     id: statusProc
     running: false
+    clearEnvironment: true
+    environment: root.childEnv
     command: []
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     onExited: function(code) {
@@ -97,9 +119,17 @@ Panel {
           && next.finished * 1000 > root.lastScanAt) root.scanNow()
     }
   }
+  // Past this the helper is stuck: its own tool timeouts add up to less.
+  Timer {
+    interval: 20000
+    running: statusProc.running
+    onTriggered: statusProc.running = false
+  }
   Process {
     id: startProc
     running: false
+    clearEnvironment: true
+    environment: root.childEnv
     command: []
     stdout: StdioCollector { id: startOut; waitForEnd: true }
     onExited: function(code) {
@@ -108,6 +138,12 @@ Panel {
       root.notice = value.error || (code ? "Update could not start" : "")
       root.refreshStatus()
     }
+  }
+  // Past this the helper is stuck: its own tool timeouts add up to less.
+  Timer {
+    interval: 30000
+    running: startProc.running
+    onTriggered: startProc.running = false
   }
   Timer {
     interval: 1800000

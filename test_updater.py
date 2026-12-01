@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -233,6 +234,45 @@ class UpdateTests(unittest.TestCase):
             result = up.scan()
         self.assertEqual(result["errors"], [])
         self.assertEqual(call.call_count, 2)
+
+    def test_call_kills_a_tool_past_the_output_cap(self):
+        rc, out, err = up.call(["/usr/bin/yes"], 10, limit=4096)
+        self.assertEqual((rc, out, err), (125, "", "Output too large"))
+
+    def test_call_kills_a_tool_past_the_deadline(self):
+        started = time.monotonic()
+        rc, _, err = up.call(["/usr/bin/sleep", "30"], 0.5)
+        self.assertEqual((rc, err), (124, "Timed out"))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_call_returns_both_streams(self):
+        rc, out, err = up.call(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"], 5)
+        self.assertEqual((rc, out, err), (3, "out\n", "err\n"))
+
+    def test_tools_get_a_fixed_path_and_no_other_environment(self):
+        with patch.dict(os.environ, {"LD_PRELOAD": "/tmp/x.so", "PATH": "/tmp/evil", "HOME": "/home/u"}, clear=True):
+            env = up.child_env({"CHECKUPDATES_DB": "/db"})
+        self.assertEqual(env, {"HOME": "/home/u", "PATH": "/usr/bin:/usr/sbin", "CHECKUPDATES_DB": "/db"})
+
+    def test_oversized_reply_and_state_are_refused(self):
+        with patch("builtins.print") as printed:
+            up.output({"rows": ["x" * (up.OUTPUT_LIMIT + 1)]})
+        self.assertIn("too large", printed.call_args[0][0])
+        up.private_dir()
+        up.STATE_FILE.write_bytes(b" " * (up.STATE_LIMIT + 1))
+        self.assertEqual(up.get_state(), {})
+
+    def test_panel_helpers_are_isolated_and_deadlined(self):
+        text = Path(__file__).with_name("Panel.qml").read_text()
+        processes = text.count("  Process {")
+        self.assertEqual(processes, 3)
+        self.assertEqual(text.count("clearEnvironment: true"), processes)
+        self.assertEqual(text.count("environment: root.childEnv"), processes)
+        self.assertEqual(text.count('["/usr/bin/python3", "-I", "-S", helper'), processes)
+        self.assertEqual(text.count("onTriggered: scanProc.running = false"), 1)
+        source = Path(__file__).with_name("updater.py").read_text()
+        self.assertNotIn("subprocess.run(", source)
+        self.assertNotIn("capture_output", source)
 
     def test_askpass_dialog_times_out(self):
         text = (Path(__file__).with_name("askpass.sh")).read_text()
