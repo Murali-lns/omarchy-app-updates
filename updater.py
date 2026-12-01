@@ -23,6 +23,7 @@ UNIT = "omarchy-app-updates.service"
 RETRY_DELAY = 3
 APP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,254}$")
 AUR_NAME = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]{0,127}$")
+FLATPAK = Path("/usr/bin/flatpak")
 OMARCHY_UPDATE = ["/usr/share/omarchy/bin/omarchy-update", "-y"]
 # The shim, askpass and native log are needed whenever pacman/sudo may run.
 NEEDS_SUDO = ("system", "aur", "all")
@@ -100,7 +101,8 @@ def scan():
             parts = line.split()
             if len(parts) >= 4 and parts[2] == "->":
                 rows.append({"source": "AUR", "name": parts[0], "version": parts[1] + " → " + parts[3], "id": parts[0]})
-    for installation in ("user", "system"):
+    # Flatpak is optional on Omarchy; without it there is simply nothing to list.
+    for installation in ("user", "system") if FLATPAK.exists() else ():
         rc, raw, err = call(["/usr/bin/flatpak", "remote-ls", "--updates", "--app", "-j", "--" + installation], 35)
         if rc != 0:
             errors.append("Flatpak (" + installation + "): " + (err.strip() or f"exit {rc}")[:180])
@@ -122,6 +124,38 @@ def scan():
 def unit_active():
     rc, text, _ = call(["/usr/bin/systemctl", "--user", "is-active", UNIT], 4)
     return rc == 0 and text.strip() in ("active", "activating")
+
+
+# Processes that sit in the update's cgroup only while a password is wanted:
+# sudo's askpass dialog, and pkexec before polkit has authorised it (it then
+# execs its target and its name changes).
+PROMPT_COMMS = ("zenity", "pkexec")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def unit_cgroup():
+    rc, text, _ = call(["/usr/bin/systemctl", "--user", "show", "-p", "ControlGroup", "--value", UNIT], 4)
+    path = text.strip() if rc == 0 else ""
+    return CGROUP_ROOT / path.lstrip("/") if path.startswith("/") else None
+
+
+def waiting_for_password(cgroup=None):
+    cgroup = cgroup or unit_cgroup()
+    if cgroup is None or not cgroup.is_dir():
+        return False
+    for procs in [cgroup / "cgroup.procs", *cgroup.rglob("*/cgroup.procs")]:
+        try:
+            pids = procs.read_text().split()
+        except OSError:
+            continue
+        for pid in pids:
+            try:
+                comm = Path(f"/proc/{int(pid)}/comm").read_text().strip()
+            except (OSError, ValueError):
+                continue
+            if comm in PROMPT_COMMS:
+                return True
+    return False
 
 
 def reboot_reason():
@@ -171,12 +205,16 @@ def status():
     if state.get("phase") == "complete":
         reason = reboot_reason()
         if reason:
-            state["reboot"] = reason + " — reboot to finish."
+            state["reboot"] = reason + ": reboot to finish."
     # A crashed or killed transient unit is not a successful update.
     if state.get("phase") == "running" and not unit_active():
         state = dict(state)
         state["phase"] = "interrupted"
         state["message"] = "Update service stopped; check the update log before retrying."
+    elif state.get("phase") == "running" and waiting_for_password():
+        state = dict(state)
+        state["waiting"] = "password"
+        state["message"] = "Waiting for your password: look for the authentication dialog."
     if state.get("phase") == "starting" and not unit_active() and time.time() - state.get("started", 0) > 20:
         state = dict(state)
         state["phase"] = "interrupted"
@@ -249,6 +287,18 @@ def start(kind, installation, appid):
     return {"started": True, "message": "Starting background update…"}
 
 
+def failure_message(rc):
+    try:
+        with LOG_FILE.open("rb") as file:
+            file.seek(max(0, LOG_FILE.stat().st_size - 8192))
+            tail = file.read().decode("utf-8", "replace")
+    except OSError:
+        tail = ""
+    if "no password was provided" in tail:
+        return "Update stopped: the password prompt was cancelled or timed out. Nothing was changed after that point."
+    return "Update failed (exit " + str(rc) + "). Review the log."
+
+
 def run(kind, installation, appid):
     if installation == "-":
         installation = ""
@@ -300,7 +350,7 @@ def run(kind, installation, appid):
                 os.close(each)
             state["finished"] = int(time.time())
             state["phase"] = "complete" if rc == 0 else "failed"
-            state["message"] = "Update completed." if rc == 0 else "Update failed (exit " + str(rc) + "). Review the log."
+            state["message"] = "Update completed." if rc == 0 else failure_message(rc)
             state["exitCode"] = rc
             save_state(state)
         return rc

@@ -151,6 +151,8 @@ Panel {
     bar: root.bar
     text: "\uf021"
     active: root.updating || root.rows.length > 0 || !!root.job.reboot
+    // The count badge is the notice. Do not paint the glyph in the urgent color.
+    useActiveColor: false
     tooltipText: root.updating ? "Updating in background"
                : root.job.reboot ? root.job.reboot
                : root.rows.length === 0 ? "Everything is up to date"

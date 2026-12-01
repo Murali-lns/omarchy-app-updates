@@ -197,6 +197,47 @@ class UpdateTests(unittest.TestCase):
         with patch.object(up, "unit_active", return_value=False):
             self.assertEqual(up.status()["phase"], "interrupted")
 
+    def test_running_job_waiting_on_password_says_so(self):
+        up.save_state({"phase": "running", "started": 1, "message": "Updating in background…"})
+        with patch.object(up, "unit_active", return_value=True), \
+                patch.object(up, "waiting_for_password", return_value=True):
+            state = up.status()
+        self.assertEqual(state["phase"], "running")
+        self.assertEqual(state["waiting"], "password")
+        self.assertIn("password", state["message"])
+
+    def test_prompt_detection_reads_the_unit_cgroup(self):
+        cgroup = Path(self.temp.name) / "cg"
+        (cgroup / "sub").mkdir(parents=True)
+        (cgroup / "cgroup.procs").write_text(str(os.getpid()) + "\n")
+        (cgroup / "sub" / "cgroup.procs").write_text("")
+        self.assertFalse(up.waiting_for_password(cgroup))
+        sleeper = subprocess.Popen(["/usr/bin/sleep", "30"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        (cgroup / "sub" / "cgroup.procs").write_text(str(sleeper.pid) + "\n")
+        with patch.object(up, "PROMPT_COMMS", ("sleep",)):
+            self.assertTrue(up.waiting_for_password(cgroup))
+        self.assertFalse(up.waiting_for_password(Path(self.temp.name) / "missing"))
+
+    def test_cancelled_password_gets_a_plain_failure_message(self):
+        script = "echo 'sudo: no password was provided'; exit 1"
+        with patch.object(up, "job_commands", return_value=[["/bin/sh", "-c", script]]):
+            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 1)
+        self.assertIn("cancelled or timed out", up.get_state()["message"])
+
+    def test_missing_flatpak_is_not_a_scan_error(self):
+        replies = [(0, "", ""), (1, "", "")]
+        with patch.object(up, "FLATPAK", Path(self.temp.name) / "no-flatpak"), \
+                patch.object(up, "call", side_effect=replies) as call:
+            result = up.scan()
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(call.call_count, 2)
+
+    def test_askpass_dialog_times_out(self):
+        text = (Path(__file__).with_name("askpass.sh")).read_text()
+        self.assertRegex(text, r"zenity --password --timeout=\d+")
+
     def test_stale_start_detected(self):
         up.save_state({"phase": "starting", "started": 1})
         with patch.object(up, "unit_active", return_value=False):

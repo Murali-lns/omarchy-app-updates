@@ -2,7 +2,7 @@
 # Scoped to this plugin's system-update subprocess via PATH. Never receive or log a password.
 # With no terminal (how this plugin runs updates), Omarchy's stay-awake start picks
 # `pkexec` instead of `sudo`. That makes the sleep inhibitor root-owned, and the
-# user-side stop hook cannot kill it (EPERM) — failing an otherwise complete update
+# user-side stop hook cannot kill it (EPERM), failing an otherwise complete update
 # at its last step. Run that exact inhibitor as this user instead, mirroring bin/sudo,
 # so Omarchy's native stop hook can terminate the exact process it started.
 if [ "$#" -eq 7 ] &&
