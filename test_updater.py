@@ -24,8 +24,8 @@ class UpdateTests(unittest.TestCase):
         self.paths.start()
         self.addCleanup(self.paths.stop)
 
-    def test_system_command_native_unattended(self):
-        self.assertEqual(up.job_commands("system", "", ""), [["/usr/share/omarchy/bin/omarchy-update", "-y"]])
+    def test_system_command_is_omarchys_own_update(self):
+        self.assertEqual(up.job_commands("system", "", ""), [["/usr/share/omarchy/bin/omarchy-update"]])
 
     def test_flatpak_command_argv_not_shell(self):
         self.assertEqual(up.job_commands("flatpak", "user", "org.example.App"),
@@ -38,8 +38,9 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(argv[-1], "brave-bin")
 
     def test_all_runs_system_then_both_flatpak_installations(self):
-        cmds = up.job_commands("all", "", "")
-        self.assertEqual(cmds[0], ["/usr/share/omarchy/bin/omarchy-update", "-y"])
+        with patch.object(up, "FLATPAK", Path("/bin/sh")):
+            cmds = up.job_commands("all", "", "")
+        self.assertEqual(cmds[0], ["/usr/share/omarchy/bin/omarchy-update"])
         self.assertEqual([c[-1] for c in cmds[1:]], ["--user", "--system"])
 
     def test_reject_bad_actions_and_ids(self):
@@ -59,20 +60,10 @@ class UpdateTests(unittest.TestCase):
     def test_multi_step_job_stops_at_first_failure(self):
         marker = Path(self.temp.name) / "second-ran"
         cmds = [["/bin/sh", "-c", "exit 3"], ["/bin/sh", "-c", "touch " + str(marker)]]
-        with patch.object(up, "NATIVE_LOG", Path(self.temp.name) / "n.log"), \
-                patch.object(up, "job_commands", return_value=cmds):
-            self.assertEqual(up.run("all", "", ""), 3)
+        with patch.object(up, "job_commands", return_value=cmds):
+            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 3)
         self.assertFalse(marker.exists())
         self.assertEqual(up.get_state()["phase"], "failed")
-        self.assertIn("Everything", up.get_state()["label"])
-
-    def test_aur_job_gets_askpass_but_no_native_log(self):
-        native = Path(self.temp.name) / "n.log"
-        probe = [["/bin/sh", "-c", "echo \"$SUDO_ASKPASS\""]]
-        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=probe):
-            self.assertEqual(up.run("aur", "", "brave-bin"), 0)
-        self.assertEqual(up.LOG_FILE.read_text().strip(), str(up.PLUGIN / "askpass.sh"))
-        self.assertFalse(native.exists())
 
     def test_empty_scans_not_errors(self):
         with patch.object(up, "call", side_effect=[(2, "", ""), (1, "", ""), (0, "[]", ""), (0, "[]", "")]):
@@ -113,13 +104,14 @@ class UpdateTests(unittest.TestCase):
             mock.assert_called_once()
 
     def test_start_does_not_launch_if_active(self):
-        with patch.object(up, "unit_active", return_value=True), patch.object(up, "call") as mock:
-            self.assertIn("already running", up.start("system", "", "")["error"])
-            mock.assert_not_called()
+        with patch.object(up, "unit_active", return_value=True), \
+                patch.object(up, "call", return_value=(0, "", "")) as mock:
+            self.assertIn("already running", up.start("flatpak", "user", "org.example.App")["error"])
+            self.assertEqual(mock.call_count, 1)
 
-    def test_start_launches_user_service_without_terminal(self):
+    def test_flatpak_start_launches_user_service_without_terminal(self):
         with patch.object(up, "unit_active", return_value=False), patch.object(up, "call", return_value=(0, "ok", "")) as mock:
-            self.assertTrue(up.start("system", "", "")["started"])
+            self.assertTrue(up.start("flatpak", "user", "org.example.App")["started"])
         argv = mock.call_args.args[0]
         self.assertEqual(argv[0], "/usr/bin/systemd-run")
         self.assertIn("--user", argv)
@@ -127,44 +119,51 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(up.get_state()["phase"], "starting")
 
     def test_failed_launch_is_not_reported_as_running(self):
-        with patch.object(up, "unit_active", return_value=False), patch.object(up, "call", return_value=(1, "", "no bus")):
-            self.assertIn("no bus", up.start("system", "", "")["error"])
+        with patch.object(up, "unit_active", return_value=False), \
+                patch.object(up, "call", side_effect=[(0, "", ""), (1, "", "no bus")]):
+            self.assertIn("no bus", up.start("flatpak", "user", "org.example.App")["error"])
         self.assertEqual(up.get_state()["phase"], "failed")
 
-    def test_system_job_has_no_tty_and_writes_both_logs(self):
-        native = Path(self.temp.name) / "omarchy-update.log"
-        probe = ["/bin/sh", "-c", "[ -t 0 ] && echo TTY || echo NO-TTY; echo \"$OMARCHY_UPDATE_LOGGED $SUDO_ASKPASS\""]
-        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=[probe]):
-            self.assertEqual(up.run("system", "", ""), 0)
-        expected = "NO-TTY\n1 " + str(up.PLUGIN / "askpass.sh") + "\n"
-        self.assertEqual(up.LOG_FILE.read_text(), expected)
-        self.assertEqual(native.read_text(), expected)
-        self.assertEqual(native.stat().st_mode & 0o777, 0o600)
+    def test_password_jobs_go_to_omarchys_terminal_not_a_background_unit(self):
+        with patch.object(up, "call") as mock:
+            reply = up.start("system", "", "")
+        mock.assert_not_called()
+        self.assertEqual(reply["terminal"], "/usr/share/omarchy/bin/omarchy-update")
+        self.assertEqual(up.get_state(), {})
+        with patch.object(up, "call", return_value=(0, "brave-bin\n", "")):
+            aur = up.start("aur", "", "brave-bin")["terminal"]
+        self.assertTrue(aur.startswith("/usr/bin/yay -S --needed "))
+        self.assertTrue(aur.endswith(" brave-bin"))
+        with patch.object(up, "FLATPAK", Path("/bin/sh")):
+            everything = up.start("all", "", "")["terminal"]
+        self.assertEqual(everything.count(" && "), 2)
+        for kind in ("system", "aur", "all"):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                up.run(kind, "", "brave-bin" if kind == "aur" else "")
+
+    def test_terminal_command_quotes_every_argument(self):
+        with patch.object(up, "job_commands", return_value=[["/usr/bin/yay", "-S", "a b;touch x"]]):
+            self.assertEqual(up.terminal_command("aur", "", "ignored"), "/usr/bin/yay -S 'a b;touch x'")
+
+    def test_plugin_ships_no_password_helper_or_privilege_wrapper(self):
+        here = Path(__file__).parent
+        for name in ("askpass.sh", "bin/sudo", "bin/pkexec"):
+            self.assertFalse((here / name).exists(), name)
+        source = (here / "updater.py").read_text()
+        for needle in ("SUDO_ASKPASS", 'PLUGIN / "bin"', "zenity"):
+            self.assertNotIn(needle, source)
+        panel = (here / "Panel.qml").read_text()
+        self.assertIn('"/usr/share/omarchy/bin/omarchy-launch-floating-terminal-with-presentation"', panel)
+
+    def test_flatpak_job_has_no_tty_and_private_log(self):
+        probe = ["/bin/sh", "-c", "[ -t 0 ] && echo TTY || echo NO-TTY"]
+        with patch.object(up, "job_commands", return_value=[probe]):
+            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 0)
+        self.assertEqual(up.LOG_FILE.read_text(), "NO-TTY\n")
         self.assertEqual(up.get_state()["phase"], "complete")
         self.assertEqual(up.STATE_DIR.stat().st_mode & 0o777, 0o700)
         self.assertEqual(up.STATE_FILE.stat().st_mode & 0o777, 0o600)
         self.assertEqual(up.LOG_FILE.stat().st_mode & 0o777, 0o600)
-
-    def test_native_log_symlink_is_refused(self):
-        target = Path(self.temp.name) / "victim"
-        target.write_text("keep")
-        link = Path(self.temp.name) / "omarchy-update.log"
-        link.symlink_to(target)
-        probe = ["/bin/sh", "-c", "echo hi"]
-        with patch.object(up, "NATIVE_LOG", link), patch.object(up, "job_commands", return_value=[probe]):
-            self.assertEqual(up.run("system", "", ""), 0)
-        self.assertEqual(target.read_text(), "keep")
-        self.assertIn("log analysis is skipped", up.LOG_FILE.read_text())
-
-    def test_flatpak_job_skips_native_log_and_system_env(self):
-        native = Path(self.temp.name) / "omarchy-update.log"
-        probe = ["/bin/sh", "-c", "echo \"[$OMARCHY_UPDATE_LOGGED]\""]
-        with patch.object(up, "NATIVE_LOG", native), patch.object(up, "job_commands", return_value=[probe]), \
-                patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("OMARCHY_UPDATE_LOGGED", None)
-            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 0)
-        self.assertEqual(up.LOG_FILE.read_text(), "[]\n")
-        self.assertFalse(native.exists())
 
     def test_failed_job_is_not_reported_success(self):
         with patch.object(up, "job_commands", return_value=[["/bin/sh", "-c", "exit 42"]]):
@@ -197,35 +196,6 @@ class UpdateTests(unittest.TestCase):
         up.save_state({"phase": "running", "started": 1})
         with patch.object(up, "unit_active", return_value=False):
             self.assertEqual(up.status()["phase"], "interrupted")
-
-    def test_running_job_waiting_on_password_says_so(self):
-        up.save_state({"phase": "running", "started": 1, "message": "Updating in background…"})
-        with patch.object(up, "unit_active", return_value=True), \
-                patch.object(up, "waiting_for_password", return_value=True):
-            state = up.status()
-        self.assertEqual(state["phase"], "running")
-        self.assertEqual(state["waiting"], "password")
-        self.assertIn("password", state["message"])
-
-    def test_prompt_detection_reads_the_unit_cgroup(self):
-        cgroup = Path(self.temp.name) / "cg"
-        (cgroup / "sub").mkdir(parents=True)
-        (cgroup / "cgroup.procs").write_text(str(os.getpid()) + "\n")
-        (cgroup / "sub" / "cgroup.procs").write_text("")
-        self.assertFalse(up.waiting_for_password(cgroup))
-        sleeper = subprocess.Popen(["/usr/bin/sleep", "30"])
-        self.addCleanup(sleeper.wait)
-        self.addCleanup(sleeper.kill)
-        (cgroup / "sub" / "cgroup.procs").write_text(str(sleeper.pid) + "\n")
-        with patch.object(up, "PROMPT_COMMS", ("sleep",)):
-            self.assertTrue(up.waiting_for_password(cgroup))
-        self.assertFalse(up.waiting_for_password(Path(self.temp.name) / "missing"))
-
-    def test_cancelled_password_gets_a_plain_failure_message(self):
-        script = "echo 'sudo: no password was provided'; exit 1"
-        with patch.object(up, "job_commands", return_value=[["/bin/sh", "-c", script]]):
-            self.assertEqual(up.run("flatpak", "user", "org.example.App"), 1)
-        self.assertIn("cancelled or timed out", up.get_state()["message"])
 
     def test_missing_flatpak_is_not_a_scan_error(self):
         replies = [(0, "", ""), (1, "", "")]
@@ -275,33 +245,11 @@ class UpdateTests(unittest.TestCase):
         self.assertNotIn("subprocess.run(", source)
         self.assertNotIn("capture_output", source)
 
-    def test_askpass_dialog_times_out(self):
-        text = (Path(__file__).with_name("askpass.sh")).read_text()
-        self.assertRegex(text, r"zenity --password --timeout=\d+")
-
     def test_stale_start_detected(self):
         up.save_state({"phase": "starting", "started": 1})
         with patch.object(up, "unit_active", return_value=False):
             self.assertEqual(up.status()["phase"], "interrupted")
 
-    def test_privilege_shims_are_executable_shell(self):
-        # Both runners Omarchy's update chain can pick need a PATH shim: with no
-        # TTY, stay-awake start chooses pkexec, and a root-owned sleep inhibitor
-        # cannot be released by the user-side stop hook (the 2026-10-08 failure).
-        shim_dir = Path(__file__).with_name("bin")
-        for name in ("sudo", "pkexec"):
-            shim = shim_dir / name
-            self.assertTrue(shim.is_file(), name)
-            self.assertTrue(os.access(shim, os.X_OK), name)
-            self.assertEqual(subprocess.run(["/bin/sh", "-n", str(shim)], check=False).returncode, 0, name)
-
-    def test_pkexec_shim_keeps_the_inhibitor_user_owned(self):
-        # The exact stay-awake argv runs systemd-inhibit directly as this user;
-        # every other pkexec call passes through to the real binary unchanged.
-        text = (Path(__file__).with_name("bin") / "pkexec").read_text(encoding="utf-8")
-        self.assertIn("'--who=omarchy-update'", text)
-        self.assertIn('exec /usr/bin/systemd-inhibit "$@"', text)
-        self.assertIn('exec /usr/bin/pkexec "$@"', text)
 
 
 if __name__ == "__main__":

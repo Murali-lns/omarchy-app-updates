@@ -2,12 +2,12 @@
 """Unprivileged bridge for the App Updates bar panel. Never handles passwords."""
 import argparse
 import fcntl
-import itertools
 import json
 import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import subprocess
 import sys
 import time
@@ -17,8 +17,6 @@ STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/stat
 STATE_FILE = STATE_DIR / "job.json"
 LOG_FILE = STATE_DIR / "update.log"
 LOCK_FILE = STATE_DIR / "job.lock"
-# Omarchy's post-update analyzer reads this path; its `script` wrapper normally writes it.
-NATIVE_LOG = Path("/tmp/omarchy-update.log")
 REBOOT_FLAG = Path.home() / ".local/state/omarchy/reboot-required"
 MODULES = Path("/usr/lib/modules")
 UNIT = "omarchy-app-updates.service"
@@ -34,9 +32,12 @@ CALL_OUTPUT_LIMIT = 1024 * 1024
 STATE_LIMIT = 64 * 1024
 # The panel's StdioCollector buffers the whole reply, so the cap lives here.
 OUTPUT_LIMIT = 1024 * 1024
-OMARCHY_UPDATE = ["/usr/share/omarchy/bin/omarchy-update", "-y"]
-# The shim, askpass and native log are needed whenever pacman/sudo may run.
-NEEDS_SUDO = ("system", "aur", "all")
+OMARCHY_UPDATE = ["/usr/share/omarchy/bin/omarchy-update"]
+# Jobs that need the administrator password run in Omarchy's own update
+# terminal, where sudo prompts on a real TTY. The plugin ships no askpass
+# helper or sudo wrapper, so nothing in this user-writable checkout ever sits
+# on the password path.
+TERMINAL_KINDS = ("system", "aur", "all")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
@@ -184,41 +185,6 @@ def unit_active():
     return rc == 0 and text.strip() in ("active", "activating")
 
 
-# Processes that sit in the update's cgroup only while a password is wanted:
-# sudo's askpass dialog, and pkexec before polkit has authorised it (it then
-# execs its target and its name changes).
-PROMPT_COMMS = ("zenity", "pkexec")
-CGROUP_ROOT = Path("/sys/fs/cgroup")
-
-
-def unit_cgroup():
-    rc, text, _ = call(["/usr/bin/systemctl", "--user", "show", "-p", "ControlGroup", "--value", UNIT], 4)
-    path = text.strip() if rc == 0 else ""
-    return CGROUP_ROOT / path.lstrip("/") if path.startswith("/") else None
-
-
-def waiting_for_password(cgroup=None):
-    cgroup = cgroup or unit_cgroup()
-    if cgroup is None or not cgroup.is_dir():
-        return False
-    nested = itertools.islice(cgroup.rglob("*/cgroup.procs"), 64)
-    for procs in itertools.chain([cgroup / "cgroup.procs"], nested):
-        try:
-            with procs.open("rb") as file:
-                pids = file.read(64 * 1024).split()
-        except OSError:
-            continue
-        for pid in pids[:4096]:
-            try:
-                with open(f"/proc/{int(pid)}/comm", "rb") as file:
-                    comm = file.read(64).decode("utf-8", "replace").strip()
-            except (OSError, ValueError):
-                continue
-            if comm in PROMPT_COMMS:
-                return True
-    return False
-
-
 def reboot_reason():
     """Mirror omarchy-update-restart's checks without prompting."""
     running = os.uname().release
@@ -236,20 +202,8 @@ def reboot_reason():
     return ""
 
 
-def open_native_log():
-    """Open Omarchy's analyzer log without following links or reusing another user's file."""
-    try:
-        fd = os.open(NATIVE_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except OSError:
-        return None
-    if os.fstat(fd).st_uid != os.getuid():
-        os.close(fd)
-        return None
-    return fd
-
-
 def run_logged(command, env, fds):
-    """Run without a PTY so Omarchy's prompts skip instead of waiting; copy output to every log."""
+    """Run a background (Flatpak) step with no TTY; copy its output to every log."""
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, env=env)
     assert proc.stdout is not None
@@ -272,10 +226,6 @@ def status():
         state = dict(state)
         state["phase"] = "interrupted"
         state["message"] = "Update service stopped; check the update log before retrying."
-    elif state.get("phase") == "running" and waiting_for_password():
-        state = dict(state)
-        state["waiting"] = "password"
-        state["message"] = "Waiting for your password: look for the authentication dialog."
     if state.get("phase") == "starting" and not unit_active() and time.time() - state.get("started", 0) > 20:
         state = dict(state)
         state["phase"] = "interrupted"
@@ -309,11 +259,17 @@ def job_commands(kind, installation, appid):
                      "--answerclean", "None", "--answeredit", "None", "--removemake", appid]]
         raise ValueError("Invalid update selection")
     if kind == "system":
-        # Omarchy's own -y upgrade manages pacman, AUR, migrations, snapshots.
+        # Omarchy's own upgrade manages pacman, AUR, migrations, snapshots.
         return [OMARCHY_UPDATE]
     if kind == "all":
-        return [OMARCHY_UPDATE, flatpak_update("user"), flatpak_update("system")]
+        flatpaks = [flatpak_update("user"), flatpak_update("system")] if FLATPAK.exists() else []
+        return [OMARCHY_UPDATE] + flatpaks
     raise ValueError("Invalid update selection")
+
+
+def terminal_command(kind, installation, appid):
+    """The command line Omarchy's update terminal runs; each step is shell-quoted."""
+    return " && ".join(shlex.join(argv) for argv in job_commands(kind, installation, appid))
 
 
 LABELS = {"system": "System packages (full Omarchy update)", "all": "Everything (system, AUR, Flatpak)"}
@@ -335,6 +291,9 @@ def start(kind, installation, appid):
         rc, _, _ = call(["/usr/bin/pacman", "-Qmq", appid], 5)
         if rc:
             raise ValueError("Not an installed AUR package")
+    if kind in TERMINAL_KINDS:
+        return {"terminal": terminal_command(kind, installation, appid),
+                "message": "Opened Omarchy's update terminal. Enter your password there; refresh when it finishes."}
     if unit_active():
         return {"error": "An update is already running"}
     save_state({"phase": "starting", "started": int(time.time()), "message": "Starting background update…"})
@@ -349,18 +308,12 @@ def start(kind, installation, appid):
 
 
 def failure_message(rc):
-    try:
-        with LOG_FILE.open("rb") as file:
-            file.seek(max(0, LOG_FILE.stat().st_size - 8192))
-            tail = file.read().decode("utf-8", "replace")
-    except OSError:
-        tail = ""
-    if "no password was provided" in tail:
-        return "Update stopped: the password prompt was cancelled or timed out. Nothing was changed after that point."
     return "Update failed (exit " + str(rc) + "). Review the log."
 
 
 def run(kind, installation, appid):
+    if kind in TERMINAL_KINDS:
+        raise ValueError("Password-protected updates run in Omarchy's update terminal")
     if installation == "-":
         installation = ""
     if appid == "-":
@@ -376,26 +329,8 @@ def run(kind, installation, appid):
         state = {"phase": "running", "label": label, "started": int(time.time()), "message": "Updating in background…"}
         save_state(state)
         env = os.environ.copy()
-        fds = []
-        if kind in NEEDS_SUDO:
-            # Skip Omarchy's `script` wrapper: its hidden PTY made interactive
-            # prompts (orphan removal, reboot) wait forever with the sleep
-            # blocker held. Without a TTY those steps report and move on. The
-            # analyzer's log is written here instead. A scoped sudo shim forces
-            # graphical askpass and runs the sleep inhibitor as this user.
-            env["OMARCHY_UPDATE_LOGGED"] = "1"
-            env["SUDO_ASKPASS"] = str(PLUGIN / "askpass.sh")
-            env["PATH"] = str(PLUGIN / "bin") + os.pathsep + env.get("PATH", "/usr/bin")
-        # The GUI agent receives the password from Zenity only through sudo's
-        # askpass pipe. Neither Python nor the journal sees the password.
-        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
-        fds.append(fd)
-        if kind in ("system", "all"):
-            native = open_native_log()
-            if native is None:
-                os.write(fd, b"Note: could not write /tmp/omarchy-update.log; Omarchy's log analysis is skipped.\n")
-            else:
-                fds.append(native)
+        fds = [os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)]
+        fd = fds[0]
         rc = 127
         try:
             try:

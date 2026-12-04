@@ -19,6 +19,7 @@ Panel {
   property var errors: []
   property var job: ({})
   property bool launching: false
+  readonly property string updateTerminal: "/usr/share/omarchy/bin/omarchy-launch-floating-terminal-with-presentation"
   property bool scanning: false
   property string notice: ""
   property real lastScanAt: 0
@@ -63,7 +64,7 @@ Panel {
   function applyUpdate(kind, installation, appid) {
     if (busy) return
     launching = true
-    notice = "Starting background update…"
+    notice = "Starting update…"
     startProc.command = ["/usr/bin/python3", "-I", "-S", helper, "start", kind, installation || "", appid || ""]
     startProc.running = true
   }
@@ -134,6 +135,14 @@ Panel {
     stdout: StdioCollector { id: startOut; waitForEnd: true }
     onExited: function(code) {
       var value = root.decode(startOut.text)
+      if (value.terminal && !value.error) {
+        // Omarchy's own launcher, as the stock update icon uses: sudo asks
+        // for the password on that terminal's TTY, never through this plugin.
+        Quickshell.execDetached([root.updateTerminal, String(value.terminal)])
+        root.launching = false
+        root.notice = value.message || ""
+        return
+      }
       root.launching = !!value.started
       root.notice = value.error || (code ? "Update could not start" : "")
       root.refreshStatus()
