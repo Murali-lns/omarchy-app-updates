@@ -23,6 +23,25 @@ class UpdateTests(unittest.TestCase):
                                     LOCK_FILE=directory / "job.lock", LOG_FILE=directory / "update.log")
         self.paths.start()
         self.addCleanup(self.paths.stop)
+        # finish() would otherwise post real desktop notifications.
+        notifier = patch.object(up, "notify")
+        self.notify = notifier.start()
+        self.addCleanup(notifier.stop)
+
+    def fake_tool(self, name, body):
+        tool = Path(self.temp.name) / name
+        tool.write_text("#!/bin/sh\n" + body + "\n")
+        tool.chmod(0o755)
+        return str(tool)
+
+    def quiet_system(self, updater_body, sudo_body="exit 0", **extra):
+        """Patch the real command paths with fakes; nothing privileged runs."""
+        native = Path(self.temp.name) / "native.log"
+        fakes = {"SUDO": self.fake_tool("fake-sudo", 'echo "$@" > "$(dirname "$0")/sudo-args"\n' + sudo_body),
+                 "OMARCHY_UPDATE": [self.fake_tool("fake-omarchy-update", updater_body)],
+                 "NATIVE_LOG": native}
+        fakes.update(extra)
+        return patch.multiple(up, **fakes)
 
     def test_system_command_is_omarchys_own_update(self):
         self.assertEqual(up.job_commands("system", "", ""), [["/usr/share/omarchy/bin/omarchy-update"]])
@@ -124,34 +143,126 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("no bus", up.start("flatpak", "user", "org.example.App")["error"])
         self.assertEqual(up.get_state()["phase"], "failed")
 
-    def test_password_jobs_go_to_omarchys_terminal_not_a_background_unit(self):
-        with patch.object(up, "call") as mock:
+    def test_password_jobs_start_in_the_background_not_a_terminal(self):
+        with patch.object(up, "unit_active", return_value=False), \
+                patch.object(up, "call", return_value=(0, "", "")) as mock:
             reply = up.start("system", "", "")
-        mock.assert_not_called()
-        self.assertEqual(reply["terminal"], "/usr/share/omarchy/bin/omarchy-update")
-        self.assertEqual(up.get_state(), {})
-        with patch.object(up, "call", return_value=(0, "brave-bin\n", "")):
-            aur = up.start("aur", "", "brave-bin")["terminal"]
-        self.assertTrue(aur.startswith("/usr/bin/yay -S --needed "))
-        self.assertTrue(aur.endswith(" brave-bin"))
+        self.assertEqual(reply, {"started": True, "message": "Starting background update…"})
+        self.assertEqual(mock.call_args.args[0][0], "/usr/bin/systemd-run")
+        self.assertEqual(up.get_state()["phase"], "starting")
+
+    def test_quiet_steps_ask_once_then_run_omarchys_unattended_update(self):
+        step, rest = up.quiet_steps("system", "", "")
+        self.assertEqual(step[:2], ["/usr/bin/script", "-qefc"])
+        self.assertEqual(step[2], "/usr/bin/sudo -A /usr/bin/true || exit 90; exec /usr/bin/env "
+                                  "OMARCHY_UPDATE_LOGGED=1 /usr/share/omarchy/bin/omarchy-update -y")
+        self.assertEqual(step[3], "/tmp/omarchy-update.log")
+        self.assertEqual(rest, [])
+        step, _ = up.quiet_steps("aur", "", "brave-bin")
+        self.assertTrue(step[2].endswith("--removemake brave-bin --sudoloop"))
+        self.assertEqual(step[3], "/dev/null")
         with patch.object(up, "FLATPAK", Path("/bin/sh")):
-            everything = up.start("all", "", "")["terminal"]
-        self.assertEqual(everything.count(" && "), 2)
-        for kind in ("system", "aur", "all"):
-            with self.subTest(kind=kind), self.assertRaises(ValueError):
-                up.run(kind, "", "brave-bin" if kind == "aur" else "")
+            _, rest = up.quiet_steps("all", "", "")
+        self.assertEqual([c[-1] for c in rest], ["--user", "--system"])
+        self.assertEqual(up.quiet_steps("flatpak", "user", "org.example.App")[0], None)
+
+    def test_password_step_runs_once_then_update_on_a_hidden_terminal(self):
+        probe = '[ -t 0 ] && echo TTY; echo "logged=$OMARCHY_UPDATE_LOGGED askpass=$SUDO_ASKPASS args=$*"'
+        with self.quiet_system(probe):
+            self.assertEqual(up.run("system", "-", "-"), 0)
+            native = up.NATIVE_LOG.read_text()
+        log = up.LOG_FILE.read_text()
+        self.assertIn("TTY", log)
+        self.assertIn("logged=1 askpass=" + str(up.ASKPASS) + " args=-y", log)
+        self.assertIn("args=-y", native)
+        self.assertEqual((Path(self.temp.name) / "sudo-args").read_text(), "-A /usr/bin/true\n")
+        self.assertEqual(up.get_state()["phase"], "complete")
+        self.assertEqual(self.notify.call_args.args[0], "Updates installed")
+
+    def test_cancelled_password_changes_nothing(self):
+        marker = Path(self.temp.name) / "updater-ran"
+        with self.quiet_system("touch " + str(marker), sudo_body="exit 1"):
+            self.assertEqual(up.run("system", "-", "-"), up.NO_PASSWORD)
+        self.assertFalse(marker.exists())
+        state = up.get_state()
+        self.assertIn("password was not entered", state["message"])
+        self.assertNotIn("terminal", state)
+        self.assertEqual(self.notify.call_args.args[0], "Update cancelled")
+
+    def test_failed_update_names_the_error_and_offers_the_terminal(self):
+        nvidia = ("echo ':: installing nvidia-utils (620.85.02-2) breaks dependency "
+                  "'\\''nvidia-utils=620.73.04'\\'' required by nvidia-open'\n"
+                  "echo 'error: failed to prepare transaction (could not satisfy dependencies)'\nexit 1")
+        with self.quiet_system(nvidia):
+            self.assertEqual(up.run("system", "-", "-"), 1)
+            expected_terminal = up.terminal_command("system", "", "")
+        state = up.get_state()
+        self.assertIn("breaks dependency 'nvidia-utils=620.73.04' required by nvidia-open", state["message"])
+        self.assertEqual(state["terminal"], expected_terminal)
+        headline, body, terminal = self.notify.call_args.args
+        self.assertEqual((headline, terminal), ("Update failed", expected_terminal))
+        self.assertTrue(body.startswith(":: installing nvidia-utils"))
+
+    def test_unanswerable_question_is_ended_not_waited_on(self):
+        gum = Path(self.temp.name) / "gum"
+        gum.symlink_to("/usr/bin/sleep")
+        body = f'{gum} 60; echo "question rc=$?"'
+        started = time.monotonic()
+        with self.quiet_system(body, GUM_GRACE=0.5, WATCH_INTERVAL=0.2):
+            self.assertEqual(up.run("system", "-", "-"), 0)
+        self.assertLess(time.monotonic() - started, 20)
+        log = up.LOG_FILE.read_text()
+        self.assertIn("counted as no", log)
+        self.assertIn("question rc=143", log)
+        self.assertIn("skipped", up.get_state()["message"])
+
+    def test_second_password_request_fails_instead_of_hanging(self):
+        sudo = Path(self.temp.name) / "sudo"
+        sudo.symlink_to("/usr/bin/sleep")
+        started = time.monotonic()
+        with self.quiet_system(f"set -e; {sudo} 60; echo continued", SUDO_GRACE=0.5, WATCH_INTERVAL=0.2):
+            self.assertNotEqual(up.run("system", "-", "-"), 0)
+        self.assertLess(time.monotonic() - started, 20)
+        log = up.LOG_FILE.read_text()
+        self.assertIn("asked for the password again", log)
+        self.assertNotIn("continued", log)
+        self.assertEqual(up.get_state()["phase"], "failed")
+
+    def test_refuses_a_planted_native_log(self):
+        marker = Path(self.temp.name) / "updater-ran"
+        target = Path(self.temp.name) / "elsewhere"
+        with self.quiet_system("touch " + str(marker)):
+            up.NATIVE_LOG.symlink_to(target)
+            self.assertEqual(up.run("system", "-", "-"), 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse(target.exists())
+        self.assertEqual(up.get_state()["phase"], "failed")
+
+    def test_status_says_when_the_password_dialog_is_waiting(self):
+        up.save_state({"phase": "running", "started": int(time.time())})
+        with patch.object(up, "unit_active", return_value=True), \
+                patch.object(up, "waiting_for_password", return_value=True), \
+                patch.object(up, "call", return_value=(1, "", "")):
+            state = up.status()
+        self.assertEqual(state["waiting"], "password")
+        self.assertIn("password in the dialog", state["message"])
 
     def test_terminal_command_quotes_every_argument(self):
         with patch.object(up, "job_commands", return_value=[["/usr/bin/yay", "-S", "a b;touch x"]]):
             self.assertEqual(up.terminal_command("aur", "", "ignored"), "/usr/bin/yay -S 'a b;touch x'")
 
-    def test_plugin_ships_no_password_helper_or_privilege_wrapper(self):
+    def test_password_reaches_only_sudo_and_the_dialog_times_out(self):
         here = Path(__file__).parent
-        for name in ("askpass.sh", "bin/sudo", "bin/pkexec"):
+        for name in ("bin/sudo", "bin/pkexec"):
             self.assertFalse((here / name).exists(), name)
+        askpass = here / "askpass.sh"
+        self.assertTrue(os.access(askpass, os.X_OK))
+        text = askpass.read_text()
+        self.assertIn("exec /usr/bin/zenity --password --timeout=120 ", text)
+        self.assertNotIn(">", text.split("exec", 1)[1].replace("2>/dev/null", ""))
         source = (here / "updater.py").read_text()
-        for needle in ("SUDO_ASKPASS", 'PLUGIN / "bin"', "zenity"):
-            self.assertNotIn(needle, source)
+        self.assertNotIn("zenity", source.split("PROMPT_COMMS")[0])
+        self.assertNotIn('PLUGIN / "bin"', source)
         panel = (here / "Panel.qml").read_text()
         self.assertIn('"/usr/share/omarchy/bin/omarchy-launch-floating-terminal-with-presentation"', panel)
 
@@ -173,14 +284,25 @@ class UpdateTests(unittest.TestCase):
     def test_reboot_reason_kernel_flag_and_clean(self):
         modules = Path(self.temp.name) / "modules"
         flag = Path(self.temp.name) / "reboot-required"
-        no_hyprland = (1, "", "")
+        owned = {"rc": 0}
+
+        def fake_call(argv, timeout, env=None):
+            if argv[0] == "/usr/bin/pacman":
+                return owned["rc"], "", ""
+            return 1, "", ""  # pgrep: no Hyprland
+
         with patch.object(up, "MODULES", modules), patch.object(up, "REBOOT_FLAG", flag), \
-                patch.object(up, "call", return_value=no_hyprland):
+                patch.object(up, "call", side_effect=fake_call):
             self.assertIn("kernel", up.reboot_reason())
             running = modules / os.uname().release
             running.mkdir(parents=True)
-            (running / "vmlinuz").write_text("")
+            (running / "modules.builtin").write_text("")
             self.assertEqual(up.reboot_reason(), "")
+            # The folder Omarchy keeps for the old running kernel: present, but no package owns it.
+            owned["rc"] = 1
+            (running / "vmlinuz").write_text("")
+            self.assertIn("kernel", up.reboot_reason())
+            owned["rc"] = 0
             flag.write_text("")
             self.assertIn("require a reboot", up.reboot_reason())
 

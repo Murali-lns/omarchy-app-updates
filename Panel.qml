@@ -135,14 +135,6 @@ Panel {
     stdout: StdioCollector { id: startOut; waitForEnd: true }
     onExited: function(code) {
       var value = root.decode(startOut.text)
-      if (value.terminal && !value.error) {
-        // Omarchy's own launcher, as the stock update icon uses: sudo asks
-        // for the password on that terminal's TTY, never through this plugin.
-        Quickshell.execDetached([root.updateTerminal, String(value.terminal)])
-        root.launching = false
-        root.notice = value.message || ""
-        return
-      }
       root.launching = !!value.started
       root.notice = value.error || (code ? "Update could not start" : "")
       root.refreshStatus()
@@ -305,6 +297,16 @@ Panel {
             color: root.job.phase === "failed" || root.job.phase === "interrupted" ? Color.urgent : root.foreground
             font.family: root.fontName
             font.pixelSize: Style.font.bodySmall
+          }
+          // A failed password job can be retried where every prompt is visible:
+          // Omarchy's own launcher, as the stock update icon uses.
+          Button {
+            visible: !root.updating && root.job.phase === "failed" && !!root.job.terminal
+            text: "Open in terminal"
+            tooltipText: "Run the same update in Omarchy's update terminal to see and fix the problem"
+            bordered: true
+            focusable: true
+            onClicked: Quickshell.execDetached([root.updateTerminal, String(root.job.terminal)])
           }
           Text {
             visible: !!root.job.reboot
