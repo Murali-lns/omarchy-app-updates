@@ -32,7 +32,7 @@ Panel {
   readonly property bool updating: launching || job.phase === "running" || job.phase === "starting"
   readonly property bool busy: updating || startProc.running
   readonly property var view: Model.overview({ count: rows.length, scanning: scanning, updating: updating,
-                                                waiting: job.waiting === "password", failed: failed,
+                                                failed: failed,
                                                 checkedAt: checkedAt, now: now })
   readonly property bool jobFailed: !updating && (job.phase === "failed" || job.phase === "interrupted")
   readonly property var systemRows: rows.filter(function(r) { return r.source === "System" })
@@ -68,6 +68,7 @@ Panel {
   function scanNow() {
     if (!scanProc.running && !updating) {
       scanning = true
+      lastScanAt = Date.now()
       scanProc.command = ["/usr/bin/python3", "-I", "-S", helper, "scan"]
       scanProc.running = true
     }
@@ -96,7 +97,6 @@ Panel {
     stdout: StdioCollector { id: scanOut; waitForEnd: true }
     onExited: function(code) {
       root.scanning = false
-      root.lastScanAt = Date.now()
       var value = root.decode(scanOut.text)
       if (code !== 0 || value.error) {
         root.failed = ["System", "AUR", "Flatpak"]
@@ -135,10 +135,8 @@ Panel {
         root.launching = false
         root.notice = ""
       }
-      // Rescan whenever a job finished after the last scan. This also covers
-      // Omarchy restarting the shell mid-update, which loses in-memory state.
-      if (next.phase !== "running" && next.phase !== "starting" && next.finished
-          && next.finished * 1000 > root.lastScanAt) root.scanNow()
+      // Covers a background job, Omarchy's terminal, and updates run by hand.
+      if (Model.needsCheck(next, root.lastScanAt, Date.now())) root.scanNow()
     }
   }
   // Past this the helper is stuck: its own tool timeouts add up to less.
@@ -156,6 +154,15 @@ Panel {
     stdout: StdioCollector { id: startOut; waitForEnd: true }
     onExited: function(code) {
       var value = root.decode(startOut.text)
+      if (value.terminal && !value.error) {
+        // Omarchy's own launcher, as the stock update icon uses: sudo asks for
+        // the password on that terminal, never through this plugin.
+        Quickshell.execDetached([root.updateTerminal, String(value.terminal)])
+        root.launching = false
+        root.notice = ""
+        root.close()
+        return
+      }
       root.launching = !!value.started
       root.notice = value.error || (code ? "Update could not start" : "")
       root.refreshStatus()
@@ -366,6 +373,7 @@ Panel {
     id: appRow
     property string name: ""
     property string version: ""
+    property string where: ""
     signal update()
     width: parent ? parent.width : 0
     implicitHeight: Math.max(words.implicitHeight, rowButton.implicitHeight)
@@ -384,7 +392,7 @@ Panel {
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
       text: "Update"
-      tooltipText: "Update only " + appRow.name
+      tooltipText: "Update only " + appRow.name + appRow.where
       fontSize: Style.font.bodySmall
       bordered: true
       focusable: true
@@ -485,7 +493,7 @@ Panel {
             visible: root.rows.length > 0 && !root.updating
             width: parent.width
             text: "Update all"
-            tooltipText: "System, AUR and Flatpak, one after another"
+            tooltipText: "Flatpak apps, then Omarchy's full update, in its update terminal"
             background: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
             verticalPadding: Style.space(9)
             bordered: true
@@ -502,9 +510,9 @@ Panel {
             headline: root.job.label || "Starting update"
             Note {
               width: parent.width
-              text: root.job.waiting === "password" ? (root.job.message || "")
-                  : root.job.started && root.job.phase === "running"
-                    ? "Running in the background, started " + Model.ago(root.job.started * 1000, root.now)
+              text: root.job.started && root.job.phase === "running"
+                    ? (root.job.terminal ? "Running in its own terminal, started " : "Running in the background, started ")
+                      + Model.ago(root.job.started * 1000, root.now)
                     : root.notice || "Starting…"
             }
             Note {
@@ -529,19 +537,10 @@ Panel {
             }
             Note {
               visible: root.jobFailed && !!root.job.detail
+                       && String(root.job.message || "").indexOf(root.job.detail) < 0
               width: parent.width
               wrapMode: Text.WrapAnywhere
               text: root.job.detail || ""
-            }
-            // A failed password job can be retried where every prompt is visible:
-            // Omarchy's own launcher, as the stock update icon uses.
-            Button {
-              visible: root.job.phase === "failed" && !!root.job.terminal
-              text: "Open in terminal"
-              tooltipText: "Run the same update in Omarchy's update terminal to see and fix the problem"
-              bordered: true
-              focusable: true
-              onClicked: Quickshell.execDetached([root.updateTerminal, String(root.job.terminal)])
             }
           }
 
@@ -578,7 +577,7 @@ Panel {
               stale: root.failed.indexOf("System") >= 0
               action: Button {
                 text: "Update system"
-                tooltipText: "Omarchy's full update (also covers AUR)"
+                tooltipText: "Omarchy's full update in its update terminal (also covers AUR)"
                 fontSize: Style.font.bodySmall
                 bordered: true
                 focusable: true
@@ -652,6 +651,7 @@ Panel {
                 required property var modelData
                 name: modelData.name
                 version: modelData.version
+                where: ", in Omarchy's update terminal"
                 onUpdate: root.applyUpdate("aur", "", modelData.id)
               }
             }

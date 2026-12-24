@@ -2,18 +2,14 @@
 """Unprivileged bridge for the App Updates bar panel. Never handles passwords."""
 import argparse
 import fcntl
-import itertools
 import json
 import os
 from pathlib import Path
 import re
 import selectors
 import shlex
-import signal
-import stat
 import subprocess
 import sys
-import threading
 import time
 
 PLUGIN = Path(__file__).resolve().parent
@@ -39,20 +35,15 @@ OUTPUT_LIMIT = 1024 * 1024
 OMARCHY_BIN = Path("/usr/share/omarchy/bin")
 OMARCHY_UPDATE = [str(OMARCHY_BIN / "omarchy-update")]
 NOTIFY = OMARCHY_BIN / "omarchy-notification-send"
-UPDATE_TERMINAL = OMARCHY_BIN / "omarchy-launch-floating-terminal-with-presentation"
-# Omarchy's post-update analyzer reads this path; its own `script` wrapper writes it.
-NATIVE_LOG = Path("/tmp/omarchy-update.log")
-SCRIPT = "/usr/bin/script"
-SUDO = "/usr/bin/sudo"
-ASKPASS = PLUGIN / "askpass.sh"
-PASSWORD_KINDS = ("system", "aur", "all")
-NO_PASSWORD = 90
-# A hidden PTY answers plain reads with EOF, but gum's raw-mode prompts and a
-# sudo asking again on that PTY would wait forever. Past these grace periods
-# the watchdog ends just that process, so the update fails or moves on instead.
-WATCH_INTERVAL = 5
-GUM_GRACE = 45
-SUDO_GRACE = 90
+# These need the administrator password, so they only ever run in Omarchy's own
+# update terminal, where sudo asks. No code in this folder is on that path.
+TERMINAL_KINDS = ("system", "aur", "all")
+# omarchy-update holds a lock on this file while it runs, whoever started it.
+OMARCHY_LOCK = Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent")) / "omarchy-update.lock"
+KERNEL_LOCKS = Path("/proc/locks")
+# Each of these gets a new timestamp when packages change; a check leaves them alone.
+PACKAGE_MARKS = (Path("/var/lib/pacman/local"), Path("/var/lib/flatpak/.changed"),
+                 Path.home() / ".local/share/flatpak/.changed")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
@@ -205,33 +196,28 @@ def unit_active():
     return rc == 0 and text.strip() in ("active", "activating")
 
 
-# Processes that sit in the update's cgroup only while a password is wanted:
-# sudo's askpass dialog, and pkexec before polkit has authorised it.
-PROMPT_COMMS = ("zenity", "pkexec")
-CGROUP_ROOT = Path("/sys/fs/cgroup")
+def omarchy_update_started():
+    """When the running Omarchy update began, or 0. Reads the kernel's lock list:
+    trying the lock instead could make an update that is just starting fail."""
+    try:
+        info = OMARCHY_LOCK.lstat()
+        with KERNEL_LOCKS.open("rb") as file:
+            held = file.read(1024 * 1024).decode("ascii", "replace").split()
+    except OSError:
+        return 0
+    name = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    return int(info.st_mtime) if name in held else 0
 
 
-def unit_cgroup():
-    rc, text, _ = call(["/usr/bin/systemctl", "--user", "show", "-p", "ControlGroup", "--value", UNIT], 4)
-    path = text.strip() if rc == 0 else ""
-    return CGROUP_ROOT / path.lstrip("/") if path.startswith("/") else None
-
-
-def waiting_for_password(cgroup=None):
-    cgroup = cgroup or unit_cgroup()
-    if cgroup is None or not cgroup.is_dir():
-        return False
-    nested = itertools.islice(cgroup.rglob("*/cgroup.procs"), 64)
-    for procs in itertools.chain([cgroup / "cgroup.procs"], nested):
+def packages_changed():
+    """When packages last changed by any route, so the panel knows to check again."""
+    times = [0]
+    for mark in PACKAGE_MARKS:
         try:
-            with procs.open("rb") as file:
-                pids = file.read(64 * 1024).split()
+            times.append(int(mark.stat().st_mtime))
         except OSError:
             continue
-        for pid in pids[:4096]:
-            if process_comm(int(pid)) in PROMPT_COMMS:
-                return True
-    return False
+    return max(times)
 
 
 def reboot_reason():
@@ -253,146 +239,43 @@ def reboot_reason():
     return ""
 
 
-def process_comm(pid):
-    try:
-        with open(f"/proc/{pid}/comm", "rb") as file:
-            return file.read(64).decode("utf-8", "replace").strip()
-    except OSError:
-        return ""
-
-
-def process_start(pid):
-    """Start time in clock ticks; with the PID it names one process for its whole life."""
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as file:
-            raw = file.read(4096).decode("utf-8", "replace")
-        return int(raw.rsplit(")", 1)[1].split()[19])
-    except (OSError, IndexError, ValueError):
-        return None
-
-
-def child_pids(pid):
-    found = []
-    try:
-        tasks = os.listdir(f"/proc/{pid}/task")
-    except OSError:
-        return found
-    for task in tasks[:256]:
-        try:
-            with open(f"/proc/{pid}/task/{task}/children", "rb") as file:
-                found.extend(int(each) for each in file.read(64 * 1024).split())
-        except (OSError, ValueError):
-            continue
-    return found
-
-
-def descendants(root):
-    seen, queue = [], child_pids(root)
-    while queue and len(seen) < 4096:
-        pid = queue.pop()
-        if pid not in seen:
-            seen.append(pid)
-            queue.extend(child_pids(pid))
-    return seen
-
-
-def stop_process(pid, start, comm):
-    """SIGTERM one exact process. The pidfd pins it, so a recycled PID is never hit."""
-    try:
-        handle = os.pidfd_open(pid)
-    except OSError:
-        return False
-    try:
-        if process_start(pid) != start or process_comm(pid) != comm:
-            return False
-        signal.pidfd_send_signal(handle, signal.SIGTERM)
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(handle)
-
-
-class PromptWatchdog(threading.Thread):
-    """Ends prompts nobody can answer inside the hidden update terminal.
-
-    gum: a yes/no question; ending it counts as "no". sudo with no child for
-    the grace period is asking for a password again on the hidden terminal."""
-
-    def __init__(self, log_fd):
-        super().__init__(daemon=True)
-        self.log_fd = log_fd
-        self.root = os.getpid()
-        self.finished = threading.Event()
-        self.first_seen = {}
-        self.ended = []
-
-    def stop(self):
-        self.finished.set()
-        self.join(WATCH_INTERVAL + 2)
-
-    def check(self, now):
-        alive = set()
-        for pid in descendants(self.root):
-            comm = process_comm(pid)
-            if comm not in ("gum", "sudo"):
-                continue
-            start = process_start(pid)
-            key = (pid, start)
-            alive.add(key)
-            if comm == "sudo" and child_pids(pid):
-                self.first_seen.pop(key, None)
-                continue
-            since = self.first_seen.setdefault(key, now)
-            grace = GUM_GRACE if comm == "gum" else SUDO_GRACE
-            if now - since >= grace and stop_process(pid, start, comm):
-                self.ended.append(comm)
-                self.first_seen.pop(key, None)
-                note = ("\n[App Updates] Ended an Omarchy question nobody could answer (counted as no).\n"
-                        if comm == "gum" else
-                        "\n[App Updates] sudo asked for the password again; stopped it.\n")
-                os.write(self.log_fd, note.encode())
-        for key in list(self.first_seen):
-            if key not in alive:
-                del self.first_seen[key]
-
-    def run(self):
-        while not self.finished.wait(WATCH_INTERVAL):
-            self.check(time.monotonic())
-
-
-def run_logged(command, env, fds):
-    """Run one step with stdin closed; copy its output to every log."""
+def run_logged(command, env, fd):
+    """Run one step with stdin closed; copy its output to the log."""
     proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, env=env)
     assert proc.stdout is not None
     source = proc.stdout.fileno()
     for chunk in iter(lambda: os.read(source, 65536), b""):
-        for fd in fds:
-            os.write(fd, chunk)
+        os.write(fd, chunk)
     proc.stdout.close()
     return proc.wait()
 
 
 def status():
+    changed = packages_changed()
+    started = omarchy_update_started()
+    if started:
+        return {"phase": "running", "terminal": True, "label": "Omarchy update", "started": started, "changed": changed}
     state = get_state()
-    if state.get("phase") == "complete":
-        reason = reboot_reason()
-        if reason:
-            state["reboot"] = reason + ": reboot to finish."
     # A crashed or killed transient unit is not a successful update.
     if state.get("phase") == "running" and not unit_active():
         state = dict(state)
         state["phase"] = "interrupted"
         state["message"] = "Update service stopped; check the update log before retrying."
-    elif state.get("phase") == "running" and waiting_for_password():
-        state = dict(state)
-        state["waiting"] = "password"
-        state["message"] = "Enter your password in the dialog (it closes after 2 minutes)."
     if state.get("phase") == "starting" and not unit_active() and time.time() - state.get("started", 0) > 20:
         state = dict(state)
         state["phase"] = "interrupted"
         state["message"] = "Update service never started; try again after reviewing the log."
+    # Updates in the terminal write no state here. Once packages change after a
+    # finished job, its result is old news: drop it, failures included.
+    if state.get("phase") in ("complete", "failed", "interrupted") \
+            and changed > (state.get("finished") or state.get("started", 0)):
+        state = {}
+    if state.get("phase") not in ("running", "starting"):
+        reason = reboot_reason()
+        if reason:
+            state["reboot"] = reason + ": reboot to finish."
+    state["changed"] = changed
     if state.get("phase") in ("running", "failed", "interrupted"):
         try:
             with LOG_FILE.open("rb") as file:
@@ -425,46 +308,16 @@ def job_commands(kind, installation, appid):
         # Omarchy's own upgrade manages pacman, AUR, migrations, snapshots.
         return [OMARCHY_UPDATE]
     if kind == "all":
+        # Flatpak first: answering "no" to Omarchy's start question then stops
+        # everything still to come, and its reboot question comes last.
         flatpaks = [flatpak_update("user"), flatpak_update("system")] if FLATPAK.exists() else []
-        return [OMARCHY_UPDATE] + flatpaks
+        return flatpaks + [OMARCHY_UPDATE]
     raise ValueError("Invalid update selection")
 
 
 def terminal_command(kind, installation, appid):
     """The command line Omarchy's update terminal runs; each step is shell-quoted."""
     return " && ".join(shlex.join(argv) for argv in job_commands(kind, installation, appid))
-
-
-def quiet_steps(kind, installation, appid):
-    """The background form of a job: (password step or None, steps that need no password).
-
-    The password step runs in a hidden terminal made by `script`, exactly like
-    Omarchy's own wrapper. sudo's ticket belongs to that terminal, so the one
-    graphical prompt at the start covers every later sudo in the update, and
-    Omarchy's keepalive keeps it fresh. stdin is closed, so plain reads get EOF."""
-    commands = job_commands(kind, installation, appid)
-    if kind not in PASSWORD_KINDS:
-        return None, commands
-    first, rest = commands[0], commands[1:]
-    if first == OMARCHY_UPDATE:
-        # -y: no start question and no reboot question; OMARCHY_UPDATE_LOGGED
-        # stops omarchy-update wrapping itself in a second `script`.
-        target, log = ["/usr/bin/env", "OMARCHY_UPDATE_LOGGED=1"] + first + ["-y"], str(NATIVE_LOG)
-    else:
-        target, log = first + ["--sudoloop"], "/dev/null"
-    inner = f"{SUDO} -A /usr/bin/true || exit {NO_PASSWORD}; exec {shlex.join(target)}"
-    return [SCRIPT, "-qefc", inner, log], rest
-
-
-def native_log_safe():
-    """script follows links when it opens the log; refuse one planted by someone else."""
-    try:
-        info = os.lstat(NATIVE_LOG)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
 
 
 ERROR_HINTS = ("breaks dependency", "are in conflict", "conflicting files", "could not satisfy")
@@ -492,22 +345,10 @@ def log_tail(limit=16384):
         return ""
 
 
-def notify(headline, body, terminal=""):
+def notify(headline, body):
     if not NOTIFY.exists():
         return
-    argv = [str(NOTIFY), "-u", "critical" if terminal else "normal", headline, body]
-    if terminal:
-        argv += ["--exec", str(UPDATE_TERMINAL), terminal]
-    call(argv, 15, {"PATH": str(OMARCHY_BIN) + ":" + TRUSTED_PATH})
-
-
-LABELS = {"system": "System packages (full Omarchy update)", "all": "Everything (system, AUR, Flatpak)"}
-
-
-def job_label(kind, installation, appid):
-    if kind in LABELS:
-        return LABELS[kind]
-    return ("AUR: " if kind == "aur" else "Flatpak " + installation + ": ") + appid
+    call([str(NOTIFY), "-u", "normal", headline, body], 15, {"PATH": str(OMARCHY_BIN) + ":" + TRUSTED_PATH})
 
 
 def start(kind, installation, appid):
@@ -520,8 +361,10 @@ def start(kind, installation, appid):
         rc, _, _ = call(["/usr/bin/pacman", "-Qmq", appid], 5)
         if rc:
             raise ValueError("Not an installed AUR package")
-    if unit_active():
+    if omarchy_update_started() or unit_active():
         return {"error": "An update is already running"}
+    if kind in TERMINAL_KINDS:
+        return {"terminal": terminal_command(kind, installation, appid)}
     save_state({"phase": "starting", "started": int(time.time()), "message": "Starting background update…"})
     argv = ["/usr/bin/systemd-run", "--user", "--collect", "--unit=" + UNIT,
             "/usr/bin/python3", str(PLUGIN / "updater.py"), "run", kind, installation or "-", appid or "-"]
@@ -534,73 +377,54 @@ def start(kind, installation, appid):
 
 
 def failure_message(rc):
-    if rc == NO_PASSWORD:
-        return "Update cancelled: the password was not entered. Nothing was changed."
     summary = failure_summary(log_tail())
     return "Update failed: " + summary if summary else "Update failed (exit " + str(rc) + "). Review the log."
 
 
-def finish(state, rc, kind, installation, appid, ended):
+def finish(state, rc):
     state["finished"] = int(time.time())
     state["phase"] = "complete" if rc == 0 else "failed"
     state["message"] = "Update completed." if rc == 0 else failure_message(rc)
-    if "gum" in ended and rc == 0:
-        state["message"] += " Omarchy asked a question nobody could answer; it was skipped."
     state["exitCode"] = rc
-    retry = kind in PASSWORD_KINDS and rc not in (0, NO_PASSWORD)
-    if retry:
-        state["terminal"] = terminal_command(kind, installation, appid)
     save_state(state)
     if rc == 0:
         notify("Updates installed", reboot_reason() or state["label"])
-    elif rc == NO_PASSWORD:
-        notify("Update cancelled", "The password was not entered. Nothing was changed.")
     else:
-        notify("Update failed", failure_summary(log_tail()) or state["message"], state.get("terminal", ""))
+        notify("Update failed", failure_summary(log_tail()) or state["message"])
 
 
 def run(kind, installation, appid):
+    if kind in TERMINAL_KINDS:
+        raise ValueError("This update needs a password, so it runs in Omarchy's update terminal")
     if installation == "-":
         installation = ""
     if appid == "-":
         appid = ""
-    password_step, commands = quiet_steps(kind, installation, appid)
+    commands = job_commands(kind, installation, appid)
     private_dir()
     with LOCK_FILE.open("a+b") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 1
-        label = job_label(kind, installation, appid)
+        label = "Flatpak " + installation + ": " + appid
         state = {"phase": "running", "label": label, "started": int(time.time()), "message": "Updating in background…"}
         save_state(state)
         env = os.environ.copy()
-        if password_step:
-            env.update({"SUDO_ASKPASS": str(ASKPASS), "SHELL": "/usr/bin/bash"})
-            env.setdefault("OMARCHY_PATH", str(OMARCHY_BIN.parent))
-        fds = [os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)]
-        fd = fds[0]
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
         rc = 127
-        watchdog = PromptWatchdog(fd)
-        watchdog.start()
         try:
             try:
-                if password_step and kind != "aur" and not native_log_safe():
-                    os.write(fd, b"Refusing to start: /tmp/omarchy-update.log is not a plain file owned by you.\n")
-                    rc = 1
-                else:
-                    for command in ([password_step] if password_step else []) + commands:
-                        rc = run_logged(command, env, fds)
-                        if rc:
-                            break
+                for command in commands:
+                    rc = run_logged(command, env, fd)
+                    if rc:
+                        break
             except OSError as exc:
                 os.write(fd, ("Could not run update: " + str(exc) + "\n").encode())
                 rc = 127
         finally:
-            watchdog.stop()
-            for each in fds:
-                os.close(each)
-            finish(state, rc, kind, installation, appid, watchdog.ended)
+            os.close(fd)
+            finish(state, rc)
         return rc
 
 

@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url)
 const Model = require("./UpdateModel.js")
 
 const NOW = 1_800_000_000_000
-const base = { count: 0, scanning: false, updating: false, waiting: false, failed: [], checkedAt: NOW - 120000, now: NOW }
+const base = { count: 0, scanning: false, updating: false, failed: [], checkedAt: NOW - 120000, now: NOW }
 const view = (extra) => Model.overview({ ...base, ...extra })
 
 test("up to date is claimed only after a check where every source answered", () => {
@@ -37,10 +37,18 @@ test("a source that failed keeps its rows and the others are replaced", () => {
   assert.deepEqual(Model.mergeRows(old, next, []).map(r => r.id), ["git"])
 })
 
-test("updating and password states win over the count", () => {
+test("updating wins over the count", () => {
   assert.equal(view({ updating: true, count: 4 }).title, "Updating")
-  assert.equal(view({ updating: true, waiting: true }).title, "Waiting for your password")
   assert.equal(view({ count: 1 }).title, "1 update ready")
+})
+
+test("packages changing after the last check ask for a new one, once they settle", () => {
+  const at = (msAgo) => (NOW - msAgo) / 1000
+  assert.equal(Model.needsCheck({ changed: at(20000) }, NOW - 60000, NOW), true)
+  assert.equal(Model.needsCheck({ changed: at(3000) }, NOW - 60000, NOW), false)
+  assert.equal(Model.needsCheck({ changed: at(90000) }, NOW - 60000, NOW), false)
+  assert.equal(Model.needsCheck({ phase: "running", changed: at(20000) }, NOW - 60000, NOW), false)
+  assert.equal(Model.needsCheck({ phase: "failed", finished: at(20000) }, NOW - 60000, NOW), true)
 })
 
 test("a pending reboot is the tooltip unless an update is running", () => {

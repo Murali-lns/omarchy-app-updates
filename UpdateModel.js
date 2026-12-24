@@ -40,7 +40,7 @@ function ago(then, now) {
   return Math.floor(mins / 1440) + " d ago"
 }
 
-// s: { count, scanning, updating, waiting, failed, checkedAt, now }
+// s: { count, scanning, updating, failed, checkedAt, now }
 // checkedAt is the last check in which every source answered.
 // "Up to date" is only ever claimed after such a check.
 function overview(s) {
@@ -48,7 +48,7 @@ function overview(s) {
   var state, title
   if (s.updating) {
     state = "updating"
-    title = s.waiting ? "Waiting for your password" : "Updating"
+    title = "Updating"
   } else if (s.count > 0) {
     state = "ready"
     title = plural(s.count, "update") + " ready"
@@ -69,6 +69,15 @@ function overview(s) {
   return { state: state, title: title, meta: meta }
 }
 
+// Is the list older than the packages? Times in the job are in seconds. An
+// install changes packages many times, so wait until they have been still a while.
+var SETTLE = 10000
+function needsCheck(job, lastScanAt, now) {
+  if (job.phase === "running" || job.phase === "starting") return false
+  var last = Math.max(job.finished || 0, job.changed || 0) * 1000
+  return last > lastScanAt && now - last >= SETTLE
+}
+
 // One line for the bar tooltip, most pressing first.
 function tooltip(view, reboot, failed) {
   if (view.state === "updating") return view.title
@@ -82,6 +91,7 @@ function tooltip(view, reboot, failed) {
 if (typeof module !== "undefined") {
   module.exports = {
     group: group, plural: plural, mergeRows: mergeRows, failedGroups: failedGroups,
-    joinNames: joinNames, ago: ago, overview: overview, tooltip: tooltip
+    joinNames: joinNames, ago: ago, overview: overview, needsCheck: needsCheck,
+    tooltip: tooltip
   }
 }
