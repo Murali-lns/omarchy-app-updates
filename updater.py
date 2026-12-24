@@ -150,7 +150,7 @@ def call(argv, timeout, env=None, limit=CALL_OUTPUT_LIMIT):
 
 
 def scan():
-    rows, errors = [], []
+    rows, errors, failed = [], [], []
     # A private sync database: the shared /tmp/checkup-db-$UID collides with any
     # other checkupdates run (its exit trap even deletes the other run's lock).
     private_dir()
@@ -161,6 +161,7 @@ def scan():
             break
         time.sleep(RETRY_DELAY)  # transient: network not up yet, mirror hiccup
     if rc not in (0, 2):
+        failed.append("System")
         errors.append("System packages: " + (err.strip() or f"exit {rc}")[:180])
     else:
         for line in text.splitlines():
@@ -169,6 +170,7 @@ def scan():
                 rows.append({"source": "System", "name": parts[0], "version": parts[1] + " → " + parts[3], "id": parts[0]})
     rc, text, err = call(["/usr/bin/yay", "-Qua"], 45)
     if rc not in (0, 1) or (rc == 1 and (text.strip() or err.strip())):
+        failed.append("AUR")
         errors.append("AUR: " + (err.strip() or text.strip() or f"exit {rc}")[:180])
     else:
         for line in text.splitlines():
@@ -179,6 +181,7 @@ def scan():
     for installation in ("user", "system") if FLATPAK.exists() else ():
         rc, raw, err = call(["/usr/bin/flatpak", "remote-ls", "--updates", "--app", "-j", "--" + installation], 35)
         if rc != 0:
+            failed.append("Flatpak " + installation)
             errors.append("Flatpak (" + installation + "): " + (err.strip() or f"exit {rc}")[:180])
             continue
         try:
@@ -191,8 +194,10 @@ def scan():
                     rows.append({"source": "Flatpak " + installation, "name": str(entry.get("name") or appid),
                                  "version": str(entry.get("version") or entry.get("branch") or ""), "id": appid})
         except (ValueError, TypeError, AttributeError) as exc:
+            failed.append("Flatpak " + installation)
             errors.append("Flatpak (" + installation + "): " + str(exc)[:180])
-    return {"rows": rows[:500], "errors": errors, "truncated": len(rows) > 500}
+    # `failed` names rows' own sources, so the panel can keep what it last knew about them.
+    return {"rows": rows[:500], "errors": errors, "failed": failed, "truncated": len(rows) > 500}
 
 
 def unit_active():

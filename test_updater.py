@@ -86,7 +86,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_empty_scans_not_errors(self):
         with patch.object(up, "call", side_effect=[(2, "", ""), (1, "", ""), (0, "[]", ""), (0, "[]", "")]):
-            self.assertEqual(up.scan(), {"rows": [], "errors": [], "truncated": False})
+            self.assertEqual(up.scan(), {"rows": [], "errors": [], "failed": [], "truncated": False})
 
     def test_system_scan_retries_once_with_private_db(self):
         with patch.object(up, "RETRY_DELAY", 0), \
@@ -104,6 +104,7 @@ class UpdateTests(unittest.TestCase):
                                                   (0, "{", ""), (0, "[]", "")]):
             result = up.scan()
         self.assertEqual(len(result["errors"]), 3)
+        self.assertEqual(result["failed"], ["System", "AUR", "Flatpak user"])
         self.assertEqual(result["rows"], [])
 
     def test_mixed_scan_parses_safely(self):
