@@ -39,7 +39,8 @@ Panel {
   readonly property var aurRows: rows.filter(function(r) { return r.source === "AUR" })
   readonly property var flatpakRows: rows.filter(function(r) { return r.source.indexOf("Flatpak ") === 0 })
   readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color subdued: Qt.darker(foreground, 1.5)
+  // Faded, not darkened: darkening makes quiet text the loudest on a light theme.
+  readonly property color subdued: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.67)
   // Some themes map "urgent" to a cream or grey that reads as normal text on a
   // small mark. Those get a plain red, so a warning still looks like one.
   readonly property color alarm: Color.urgent.hslSaturation > 0.25
